@@ -1,0 +1,713 @@
+--- /dev/null
++++ lab12/src/devices.c
+@@ -0,0 +1,70 @@
++/** @file
++ * @brief 先映射八个 Virtio 窗口，按寄存器报告的设备编号逐个查找。
++ */
++#include "devices.h"
++#include "memory.h"
++
++/** @brief 设备区的内核虚拟起点。用这个地址读寄存器，页表负责把读写送到物理窗口。 */
++#define DEVICE_VA UINT64_C(0xffffffc080000000)
++/** @brief QEMU 在总线上给出 8 个相邻的 4 KiB 窗口。空窗口也占一页，扫描时靠设备号区分。 */
++#define DEVICE_COUNT 8u
++/** @brief 取 DEVICE_VA 的第 38 至 30 位，得到 Sv39 根下标 258。其余两级的起始下标都是 0。 */
++#define ROOT_SLOT ((DEVICE_VA >> 30) & 0x1ffu)
++
++/** @brief 链接脚本标出的启动根页表首项。这里修改的根项会随内核映射一起复制到新的用户页表。 */
++extern uint64_t __boot_page_tables_start[];
++/** @brief 中间级页表。第 0 项指向 device_l0，其他项保持无效，避免顺便映射无关地址。 */
++static uint64_t device_l1[512] __attribute__((aligned(4096)));
++/** @brief 叶表前八项各映射一个窗口。两张表都静态分配并按页对齐，不占用普通页池。 */
++static uint64_t device_l0[512] __attribute__((aligned(4096)));
++/** @brief 根项写入且旧地址翻译失效后才置真。扫描前检查此标记，避免访问尚未映射的设备。 */
++static bool ready;
++
++/** @brief 将页表的内核地址编码为 Sv39 非叶项。
++ * @param table 按 4096 字节对齐、位于内核高地址映射内的下一级表。
++ * @return 物理页号从第 10 位开始，只置有效位 V。读写执行位均为零，硬件会继续向下查表。
++ */
++static uint64_t table_pointer(const void *table) {
++    /* 减去高地址偏移才得到物理地址。右移 12 位去掉页内偏移，再把页号放进表项。 */
++    return ((((uint64_t)table - KERNEL_OFFSET) >> 12) << 10) | 1;
++}
++
++/** @brief 在启动根中接入八个设备窗口。单核启动时调用，随后创建的地址空间共享这两张表。
++ * @return 成功或已经建好返回 0。根项被其他映射占用返回 -5，保留原项。
++ */
++int devices_init(void) {
++    if (ready)
++        return 0;
++    /* 即使只用八个窗口，写根项也会替换整个 1 GiB 子树，先确认没有原来的使用者。 */
++    if (__boot_page_tables_start[ROOT_SLOT] != 0)
++        return -5;
++    for (size_t i = 0; i < DEVICE_COUNT; i++) {
++        uint64_t pa = UINT64_C(0x10001000) + i * 4096;
++        /* 只置 V、R、W、A、D，不允许用户访问和取指。 */
++        device_l0[i] = ((pa >> 12) << 10) | UINT64_C(0xc7);
++    }
++    /* 从下往上连接，最后才让处理器能从根走到填好的叶项。 */
++    device_l1[0] = table_pointer(device_l0);
++    __boot_page_tables_start[ROOT_SLOT] = table_pointer(device_l1);
++    tlb_all();
++    ready = true;
++    return 0;
++}
++
++/** @brief 按窗口地址从低到高找下一个现代 Virtio 设备。
++ * @param id 设备号。16 是显卡，18 还需检查键位才能区分键盘与指针设备。
++ * @param[in,out] cursor 下次扫描的下标。首次指向 0，命中后指向下一个窗口，8 表示扫描完毕。
++ * @return 匹配的寄存器组首地址。尚未建立映射、游标为空或没有匹配项时返回 NULL。
++ */
++volatile uint32_t *device_find(uint32_t id, size_t *cursor) {
++    if (!ready || cursor == NULL)
++        return NULL;
++    while (*cursor < DEVICE_COUNT) {
++        /* 后缀自增先用当前下标算地址，再推进游标。即使命中就返回，也不会重复选到同一设备。 */
++        volatile uint32_t *r = (volatile uint32_t *)(DEVICE_VA + (*cursor)++ * 4096);
++        /* 前三个 32 位寄存器依次是 MagicValue、Version 和 DeviceID。 */
++        if (r[0] == UINT32_C(0x74726976) && r[1] == 2 && r[2] == id)
++            return r;
++    }
++    return NULL;
++}
+--- /dev/null
++++ lab12/src/devices.h
+@@ -0,0 +1,14 @@
++/** @file
++ * @brief 按地址逐个检查 Virtio 窗口。
++ */
++#ifndef REFERENCE_DEVICES_H
++#define REFERENCE_DEVICES_H
++#include "kernel.h"
++
++/** @brief 第一次传入值为 0 的游标。找到一个设备后保留游标，就可以接着找下一个。
++ * @param id DeviceID 寄存器的值。GPU 为 16，键盘和指针设备（tablet）都是 18。
++ * @param cursor 下次查找从哪个窗口开始，指向可写的下标。
++ * @return 匹配的寄存器窗口首地址。没有更多设备时返回 NULL。
++ */
++volatile uint32_t *device_find(uint32_t id, size_t *cursor);
++#endif
+--- /dev/null
++++ lab12/src/dma.c
+@@ -0,0 +1,232 @@
++/** @file
++ * @brief 用普通物理页为 GPU 和键盘提供 DMA 缓冲区。
++ */
++#include <oslab/virtio_gpu.h>
++#include "memory.h"
++
++/** @brief 内核保管的一次连续页分配记录。单核 S 态串行操作，轮询期间不允许重入。
++ * 驱动只拿到字段副本。租约有效时，CPU 和设备看到的是两种地址下的同一片物理内存。
++ */
++struct dma_lease {
++    /** @brief 下一份仍未归还的租约，尾节点用 NULL 结束。 */
++    struct dma_lease *next;
++    /** @brief 本次分配的非零编号，只作比较。即使页面和节点地址被复用，旧编号也不会重新生效。 */
++    void *cookie;
++    /** @brief 连续物理页的起始字节地址，写入设备描述符时从这里计算。 */
++    uint64_t pa;
++    /** @brief 实际占用的物理页数，归还时连同最后一页的余量一起释放。 */
++    size_t count;
++    /** @brief 调用者申请的有效字节数。页尾对齐多出的部分不能交给设备。 */
++    size_t bytes;
++    /** @brief 为真时设备可能仍在读写。完成或复位之前不能把这些页交给另一个使用者。 */
++    bool pinned;
++};
++
++/** @brief 所有有效租约的链表头。回调用表头变量的地址识别这一组分配，增删节点不影响该地址。 */
++static struct dma_lease *leases;
++/** @brief 下一个可分配的编号。从 1 起，回绕到 0 后拒绝新请求，防止旧句柄命中新租约。 */
++static uintptr_t next_id = 1;
++
++/** @brief 给设备预留一段已清零的连续页，并把租约插到表头。
++ * @param bytes 有效长度，单位为字节。至少 1，向上取整到整页时不能溢出。
++ * @param alignment 物理首地址必须是这个字节数的整数倍，至少一页。
++ * @return 初始归 CPU 使用的租约。编号用尽、参数不合规、堆或连续页不足时返回 NULL。
++ */
++static struct dma_lease *allocate(size_t bytes, size_t alignment) {
++    if (!next_id || !bytes || bytes > SIZE_MAX - (PAGE_BYTES - 1) || alignment < PAGE_BYTES)
++        return NULL;
++    struct dma_lease *p = oslab_heap_alloc(sizeof(*p), 0);
++    if (p == NULL)
++        return NULL;
++    /* 字节数向上取整，记录仍保留原长度。申请 4097 字节会占两页，第二页只有一个字节可用。 */
++    size_t count = (bytes + PAGE_BYTES - 1) / PAGE_BYTES;
++    uint64_t pa;
++    if (physical_alloc_run(PAGE_DMA, count, alignment, &pa) != 0) {
++        /* 页池没有合适的连续区间，退掉先前在堆上申请的节点，链表还没动。 */
++        oslab_heap_free(p);
++        return NULL;
++    }
++    /* 两种资源都拿到后才消耗编号。未列出的 pinned 自动初始化为 false。 */
++    *p = (struct dma_lease){
++        .next = leases, .cookie = (void *)next_id++, .pa = pa,
++        .count = count, .bytes = bytes
++    };
++    leases = p;
++    return p;
++}
++
++/** @brief 沿内核链表寻找还有效的分配。
++ * @param cookie 驱动交还的编号，不能当作指向节点的地址。
++ * @return 编号匹配的节点，已经归还或编号不存在时返回 NULL。
++ */
++static struct dma_lease *find_lease(void *cookie) {
++    /* 只沿本表的 next 走，不解引用外部传来的 cookie。 */
++    for (struct dma_lease *p = leases; p; p = p->next)
++        if (p->cookie == cookie)
++            return p;
++    return NULL;
++}
++
++/** @brief 固定整段物理页，在设备可能访问期间禁止归还。实际读写的是队列中已提交的区间。
++ * @param p 由当前租约表查到的节点。
++ * @return 成功返回 true。节点不存在或上次借出还没结束时返回 false。
++ */
++static bool pin(struct dma_lease *p) {
++    if (p == NULL || p->pinned)
++        return false;
++    /* 使此前的内存读写排在随后的写之前。固定后再填的描述符仍要在发布时单独排序。 */
++    __asm__ volatile("fence rw, w" ::: "memory");
++    p->pinned = true;
++    return true;
++}
++
++/** @brief 解除固定，允许归还这段物理页。固定期间各槽的读写次序仍由驱动按请求管理。
++ * @param p 交给设备的租约。空指针或未固定的租约不改变状态。
++ * @pre 整段都不再供设备访问。未提交即可回滚，已经提交须等待完成或复位，超时不能视为完成。
++ */
++static void unpin(struct dma_lease *p) {
++    if (p == NULL || !p->pinned)
++        return;
++    /* 先读到完成标记，之后才读设备写回的内容。内存屏障本身不会等待设备。 */
++    __asm__ volatile("fence r, rw" ::: "memory");
++    p->pinned = false;
++}
++
++/** @brief 把租约内的一段字节换算成设备能使用的物理地址。
++ * @param p 当前有效租约，固定期间也能查。
++ * @param offset 从申请起点算起的字节数。
++ * @param bytes 非零长度，整个区间须落在申请的有效字节内。
++ * @param[out] out 成功时接收物理起点，失败时不改写。
++ * @return 区间有效且输出位置非空时返回 true。
++ */
++static bool address(const struct dma_lease *p, size_t offset, size_t bytes, uint64_t *out) {
++    /* 先确认偏移没有越界才做减法，避免 offset + bytes 在比较前回绕。 */
++    if (p == NULL || out == NULL || bytes == 0 || offset > p->bytes || bytes > p->bytes - offset)
++        return false;
++    *out = p->pa + offset;
++    return true;
++}
++
++/** @brief 完整归还一段连续页，再从内核链表摘下租约。
++ * @param p 表中归 CPU 使用的节点。成功后该指针立即失效。
++ * @return 已归还返回 true。空节点、设备占用或页池拒绝归还时返回 false，保留原记录。
++ */
++static bool release(struct dma_lease *p) {
++    if (p == NULL || p->pinned)
++        return false;
++    /* 页池还要核对每页归属。保留节点直到整段页面都归还成功。 */
++    if (physical_free_run(p->pa, p->count, PAGE_DMA) != 0)
++        return false;
++    /* slot 指向前一个节点的 next。删除第一个节点时它指向表头。 */
++    struct dma_lease **slot = &leases;
++    while (*slot != p)
++        slot = &(*slot)->next;
++    *slot = p->next;
++    oslab_heap_free(p);
++    return true;
++}
++
++/** @brief 为显卡或键盘创建一份驱动可持有的租约副本。
++ * @param ctx 与回调表一起取得的上下文。
++ * @param bytes 申请的有效字节数，必须大于 0。
++ * @param alignment 物理起点的对齐字节数，至少 4096。
++ * @param[out] out 非空的驱动记录，成功时一次写入。
++ * @return 成功返回 true。上下文不匹配、输出为空或分配失败返回 false。
++ */
++static bool gpu_allocate(void *ctx, size_t bytes, size_t alignment, struct oslab_vgpu_lease *out) {
++    if (ctx != &leases || out == NULL)
++        return false;
++    struct dma_lease *p = allocate(bytes, alignment);
++    if (p == NULL)
++        return false;
++    /* 同一段连续页。CPU 沿用实验四的高地址映射，设备用物理地址。 */
++    *out = (struct oslab_vgpu_lease){ctx, p->cookie, kernel_ptr(p->pa), bytes, p->pa};
++    return true;
++}
++
++/** @brief 从驱动副本找到内核持有的原始记录。
++ * @param ctx 取得回调表时保存的上下文。
++ * @param view 驱动交还的租约，编号、长度和两种地址都应保持原样。
++ * @return 校验通过时借用内核节点，过期、改动过或属于其他表的记录返回 NULL。
++ */
++static struct dma_lease *gpu_lease(void *ctx, const struct oslab_vgpu_lease *view) {
++    if (ctx != &leases || view == NULL || view->owner != ctx)
++        return NULL;
++    /* 只认内核保存的原始字段，不能凭副本中的地址选择待释放的页。 */
++    struct dma_lease *p = find_lease(view->cookie);
++    if (!p || kernel_ptr(p->pa) != view->cpu || p->bytes != view->bytes || p->pa != view->gpa)
++        return NULL;
++    return p;
++}
++
++/** @brief 验证副本，再把页面固定给设备。
++ * @param ctx 原回调上下文。
++ * @param p 驱动保存的有效租约。
++ * @return 首次交给设备返回 true，重复固定或副本无效返回 false。
++ */
++static bool gpu_pin(void *ctx, struct oslab_vgpu_lease *p) {
++    /* 校验副本后再改内核记录，防止设备沿用一份已经释放的旧副本。 */
++    return pin(gpu_lease(ctx, p));
++}
++
++/** @brief 设备已停止访问后解除固定，无效副本不影响其他租约。
++ * @param ctx 原回调上下文。
++ * @param p 确定没有在途请求的租约，包括尚未提交就回滚的情形。
++ */
++static void gpu_unpin(void *ctx, struct oslab_vgpu_lease *p) {
++    /* 即使副本失效，传给 unpin 的也只会是空指针，不会误改另一份租约。 */
++    unpin(gpu_lease(ctx, p));
++}
++
++/** @brief 驱动按字节区间查询来宾物理地址。
++ * @param ctx 原回调上下文。
++ * @param p 未归还的租约副本。
++ * @param offset 相对于申请起点的字节偏移。
++ * @param bytes 设备将访问的非零字节数。
++ * @param[out] out 成功时写入首字节的物理地址。
++ * @return 副本有效、范围在申请内且能写出结果时为 true。
++ */
++static bool gpu_gpa(void *ctx, const struct oslab_vgpu_lease *p, size_t offset, size_t bytes,
++                    uint64_t *out) {
++    /* 先核对整份租约，再检查其中这一段，两个范围都合法才写回地址。 */
++    return address(gpu_lease(ctx, p), offset, bytes, out);
++}
++
++/** @brief 归还物理页并作废驱动手里的副本。
++ * @param ctx 原回调上下文。
++ * @param[in,out] p 可写租约。成功时清零，失败时保留供驱动重试。
++ * @return 只有释放页和内核记录都成功时才返回 true。
++ */
++static bool gpu_release(void *ctx, struct oslab_vgpu_lease *p) {
++    if (!release(gpu_lease(ctx, p)))
++        return false;
++    /* 清零当前副本。即便还有另一份副本，链表里也已经没有这个编号。 */
++    memset(p, 0, sizeof(*p));
++    return true;
++}
++
++/** @brief 等待设备时只停顿一条指令。驱动仍独占队列，切到别的任务可能再次进入同一驱动。
++ * @param ctx 为适配统一的回调签名保留，在这里不访问租约表。
++ */
++static void poll_yield(void *ctx) {
++    /* 操作和上下文成对使用，不从另一个驱动借用回调。 */
++    (void)ctx;
++    __asm__ volatile("nop");
++}
++
++/** @brief 显卡和键盘共用的六个操作。静态存放，驱动跨多次请求保存这张表的地址仍然有效。 */
++static const struct oslab_vgpu_dma_ops gpu_ops = {
++    gpu_allocate, gpu_pin, gpu_unpin, gpu_gpa, gpu_release, poll_yield
++};
++
++/** @brief 将操作表和租约表配对交给驱动。
++ * @param[out] context 非空的指针槽，接收表头变量的地址，每次回调都要原样传回。
++ * @return 静态操作表的地址。输出位置为空时返回 NULL。
++ */
++const struct oslab_vgpu_dma_ops *oslab_dma_ops(void **context) {
++    if (context == NULL)
++        return NULL;
++    /* 传的是表头变量的地址。即使链表目前为空，驱动拿到的上下文也不会是 NULL。 */
++    *context = &leases;
++    return &gpu_ops;
++}
+--- /dev/null
++++ lab12/src/graphics.c
+@@ -0,0 +1,119 @@
++/** @file
++ * @brief 在用户地址空间和两种 Virtio 设备之间传送一帧像素或一批按键。
++ */
++#include "devices.h"
++#include "memory.h"
++#include "task.h"
++#include <oslab/input.h>
++
++/** @brief 当前键盘的驱动状态。初始全零，轮询前先看 initialized。 */
++static struct oslab_input keyboard;
++/** @brief 轮询积攒的按键记录。应用读走完整的一组以前，队首仍由内核保存。 */
++static struct oslab_input_events events;
++
++/** @brief 从总线第一个窗口开始找设备号 16 的显卡。
++ * @return 显卡寄存器的内核虚拟地址。未映射或没有显卡时返回 NULL。
++ */
++volatile uint32_t *oslab_gpu_mmio(void) {
++    /* 游标从 0 开始，只选首个匹配窗口，后面的窗口留给其他设备。 */
++    size_t cursor = 0;
++    return device_find(16, &cursor);
++}
++
++/** @brief 从用户空间复制一帧像素并同步提交，返回后用户可以立即复用原数组。
++ * @param f 当前陷阱帧。a0 为用户地址，a1 为字节数，a2 和 a3 为像素宽高，a4 须为 1（BGRA8888）。
++ * @return 成功返回 0。格式、尺寸或长度不符返回 -EINVAL，堆不足返回 -ENOMEM，其他错误沿用复制或显示服务的返回值。
++ */
++static int64_t display(struct trap_frame *f) {
++    uint64_t pointer = f->x[10], length = f->x[11], width = f->x[12], height = f->x[13];
++    /* 先限制原始参数再相乘，这里的积最多是 3686400。 */
++    if (f->x[14] != 1 || width == 0 || height == 0 || width > 1280 || height > 720 ||
++        length != width * height * 4)
++        return -OSLAB_EINVAL;
++    /* 先检查源区间，避免给一个无法读取的地址分配整帧内存。 */
++    Space *space = task_current_space();
++    int rc = user_validate(space, pointer, length, false);
++    if (rc != 0)
++        return rc;
++
++    /* 交 1 × 1 的图像时，这里只取四个字节。设备最小尺寸由驱动在自己的帧里补齐。 */
++    uint8_t *frame = oslab_heap_alloc(length, 0);
++    if (frame == NULL)
++        return -OSLAB_ENOMEM;
++    rc = user_copy_in(space, frame, pointer, length);
++    if (rc == 0)
++        rc = oslab_display_present(frame, length, (uint32_t)width, (uint32_t)height);
++    /* 驱动已用完副本。复制失败或提交失败也要归还这一帧占的堆空间。 */
++    oslab_heap_free(frame);
++    return rc;
++}
++
++/** @brief 从设备号同为 18 的键盘和指针设备中，挑出支持 A 键的设备并启动队列。
++ * @return 成功或已启动返回 0。找不到键盘返回 -ENODEV，启动失败返回 -EIO。
++ */
++int input_init(void) {
++    if (keyboard.device.initialized)
++        return 0;
++    size_t cursor = 0;
++    volatile uint32_t *r;
++    while ((r = device_find(18, &cursor)) != NULL) {
++        /* 30 是 A 的按键编号。跳过不支持它的设备，游标会从下个窗口接着找。 */
++        if (!oslab_vinput_has_key(r, 30))
++            continue;
++        if (!oslab_input_start(&keyboard, r, 1))
++            return -OSLAB_EIO;
++        oslab_printf("OSLAB_VIRTIO_INPUT_READY device_id=18 transport_version=2 "
++                     "source=keyboard queue=64\n");
++        return 0;
++    }
++    return -OSLAB_ENODEV;
++}
++
++/** @brief 在串口等待间隙取回已到达的键盘事件。未启动时不访问寄存器，也不等待下次按键。 */
++void graphics_poll(void) {
++    /* 初次启动时串口已能使用，键盘可能还没接入，不能提前碰它的队列。 */
++    if (keyboard.device.initialized)
++        (void)oslab_input_poll(&keyboard, &events);
++}
++
++/** @brief 按完整更新读取键盘记录。写到用户空间以后才允许队列前进。
++ * @param f 陷阱帧。a0 为用户目标地址，a1 为容量（1 至 16 条），a2 为保留标志，须传 0。
++ * @return 返回写出的记录数。无完整更新或放不下队首一组时返回 0。参数、设备或写回错误返回负错误码。
++ */
++static int64_t input_read(struct trap_frame *f) {
++    uint64_t address = f->x[10], capacity = f->x[11];
++    /* 每条记录占 16 字节。先排除乘法溢出，再判断条数，这两种失败对应不同错误。 */
++    if (capacity > UINT64_MAX / 16)
++        return -OSLAB_EOVERFLOW;
++    if (capacity < 1 || capacity > 16 || f->x[12] != 0)
++        return -OSLAB_EINVAL;
++    if (!keyboard.device.initialized)
++        return -OSLAB_ENODEV;
++
++    graphics_poll();
++    struct oslab_input_record batch[16];
++    /* 先看能交付几条。没有完整更新时不读取用户地址，也不删除半组事件。 */
++    size_t n = oslab_input_peek(&events, batch, capacity);
++    if (!n)
++        return 0;
++    /* 检查用户声明的完整容量，只复制实际返回的记录。失败时队首不动。 */
++    Space *space = task_current_space();
++    int rc = user_validate(space, address, capacity * sizeof(batch[0]), true);
++    if (rc != 0)
++        return rc;
++    rc = user_copy_out(space, address, batch, n * sizeof(batch[0]));
++    if (rc != 0)
++        return rc;
++    return oslab_input_commit(&events, n) ? (int64_t)n : -OSLAB_EIO;
++}
++
++/** @brief 分派显示提交和输入读取。
++ * @param frame 当前陷阱帧。上层已筛选调用号，这里只在两种操作间选择。
++ * @return 显示成功为 0，输入成功为记录数。没有当前任务返回 -ENOSYS，其他失败沿用被调函数的负错误码。
++ */
++int64_t graphics_syscall(struct trap_frame *frame) {
++    /* 两个调用都要借用当前任务的页表，启动期的内核代码没有这份上下文。 */
++    if (task_current_id() == 0)
++        return -OSLAB_ENOSYS;
++    return frame->x[17] == OSLAB_SYS_DISPLAY_SUBMIT ? display(frame) : input_read(frame);
++}
+--- lab11/src/kernel.h
++++ lab12/src/kernel.h
+@@ -9,6 +9,7 @@
+ #include <oslab/framework.h>
+ #include <oslab/memory.h>
+ #include <oslab/core-services.h>
++#include <oslab/graphics.h>
+ #include <oslab/judge.h>
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -118,6 +119,28 @@
+ void timer_start(void);
+ 
+ /**
++ * @brief 在启动页表上为八个 Virtio 设备窗口建立内核映射。
++ * @return 成功或已初始化返回 0，目标根表项已被占用返回 -5。
++ */
++int devices_init(void);
++
++/**
++ * @brief 从 Virtio 输入设备中选出支持 KEY_A 的键盘，启动接收队列。
++ * @return 就绪返回 0，找不到键盘返回 -OSLAB_ENODEV，启动失败返回 -OSLAB_EIO。
++ */
++int input_init(void);
++
++/** @brief 键盘初始化后轮询一次，把已完成的按键事件暂存在内核。这里不访问用户内存。 */
++void graphics_poll(void);
++
++/**
++ * @brief 按 a7 处理显示帧提交或读取按键两种调用。
++ * @param frame 当前任务的陷阱帧，a0 起的寄存器描述用户缓冲区。
++ * @return 提交成功返回 0，读取成功返回记录数，失败返回负错误码。
++ */
++int64_t graphics_syscall(struct trap_frame *frame);
++
++/**
+  * @brief 交还前台并投递已预约的完成记录，最后清理退出者的队列。
+  * @param id 已标记退出、尚未回收的任务号。
+  * @param status 供通知使用的退出状态。因异常结束时通知中改填 -1。
+--- lab11/src/main.c
++++ lab12/src/main.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 综合测试结束后，挂载另一份供串口交互的课程镜像。
++ * @brief 把键盘和显示接好，再从 shell 启动 mGBA。
+  */
+ 
+ #include "kernel.h"
+@@ -32,6 +32,8 @@
+  */
+ int32_t oslab_uart_try_get(void) {
+     volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)OSLAB_UART0_BASE;
++    /* shell 等串口输入时，也收一下图形窗口里的按键。 */
++    graphics_poll();
+     /* 第 0 位为 1 才读偏移 0。读一次就取走一个字节。 */
+     return (uart[5] & 1) != 0 ? (int32_t)uart[0] : -1;
+ }
+@@ -59,22 +61,30 @@
+  */
+ _Noreturn void kernel_fail(const char *message) {
+     /* 把原因放在关机前打印，kernel_shutdown 会等这行文字全部送完。 */
+-    oslab_printf("[C阶段参考] 内核错误：%s\n", message);
++    oslab_printf("[C参考内核] 内核错误：%s\n", message);
+     kernel_shutdown();
+ }
+ 
+-/** @brief 检查一连串应用的运行和资源回收，再启动可交互的 shell。 */
++/** @brief 接入显卡和键盘，检查图形与按键，最后给交互程序重新准备显示服务。 */
+ _Noreturn void oslab_main(void) {
+-    /* 从同一内核连续启动多个程序，才能发现上一个任务遗留的页、消息或输入归属。 */
++    /* 先把设备窗口加入内核页表。寄存器可读以后，驱动才能向设备提交队列。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
++    if (devices_init() != 0)
++        kernel_fail("设备窗口准备失败");
+     /* 下面的任务可以因时钟中断暂时离开处理器。 */
+     timer_start();
+-    oslab_judge_lab_11_testcase();
+     /* 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。 */
+     oslab_judge_lab_9_group_extensions_testcase();
++    if (input_init() != 0)
++        kernel_fail("键盘初始化失败");
++    oslab_judge_lab_12_testcase();
++
++    /* 图形用例已经关闭显示服务，交互用的 shell 还要再启动一次。 */
++    if (oslab_display_start() != 0)
++        kernel_fail("显示服务初始化失败");
+     oslab_printf(
+-        "[实验十一] 出现 shell 提示符后输入 editor notes 新建文件，回到 shell 后输入 exit 关机。\n");
++        "[实验十二] 出现 shell 提示符后可输入 mgba pokemon.gba --frames 50，回到 shell 后输入 exit 关机。\n");
+     services_run_shell();
+ }
+--- lab11/src/memory.h
++++ lab12/src/memory.h
+@@ -9,6 +9,8 @@
+ #define PAGE_CALLER 1u
+ /** @brief 专供页表使用的页。读写表项之前核对此编号，防止把用户数据当成下级表。 */
+ #define PAGE_TABLE 2u
++/** @brief 留给设备直接访问内存（DMA）的页，直至驱动归还整段缓冲区。 */
++#define PAGE_DMA UINT32_MAX
+ 
+ /** @brief 保存在内核堆上的地址空间描述对象。根页标识这棵树以及归它管理的数据页。 */
+ typedef struct space {
+@@ -70,6 +72,25 @@
+  * @return 成功返回 0。地址无效或编号不合要求返回 -22，归属不变。
+  */
+ int physical_transfer(uint64_t pa, uint32_t before, uint32_t after);
++
++/**
++ * @brief 分配一段已清零的连续物理页。
++ * @param owner 所有新页共用的非零编号。
++ * @param count 页数，不能为 0 或超过池的总页数。
++ * @param alignment 首地址对齐要求，按字节计，至少 4096。
++ * @param out 仅在成功时接收段首物理地址。
++ * @return 成功返回 0。参数错误返回 -22，找不到合适的连续区间返回 -12。
++ */
++int physical_alloc_run(uint32_t owner, size_t count, size_t alignment, uint64_t *out);
++
++/**
++ * @brief 核对整段连续物理页后一起归还。
++ * @param pa 第一张页的物理地址。
++ * @param count 不跨过池尾的正页数。
++ * @param owner 每页都须匹配的非零归属编号。
++ * @return 成功返回 0。范围或归属不符返回 -22，整段仍保留。
++ */
++int physical_free_run(uint64_t pa, size_t count, uint32_t owner);
+ 
+ /* memory.c 负责页表的建立、查询和回收。 */
+ 
+--- lab11/src/physical_pages.c
++++ lab12/src/physical_pages.c
+@@ -49,26 +49,38 @@
+ }
+ 
+ /**
+- * @brief 从游标开始最多查一圈。找到空闲页要记下领走它的是谁。
+- * @param owner 新页的非零归属编号，归还或移交时用它核对。
+- * @param out 成功时接收已清零的页首物理地址。
+- * @return 成功返回 0。编号为零或输出为空返回 -22，无空闲页返回 -12，失败保留原输出。
++ * @brief 从游标处查找一段对齐的连续页，找到后统一登记并清零。
++ * @param owner 整段共用的非零归属编号。
++ * @param count 所需的物理页数，从 1 到 PAGE_COUNT。
++ * @param alignment 段首物理地址的对齐要求，按字节计，至少一页。
++ * @param out 成功时接收第一张页的物理地址，失败保留原值。
++ * @return 成功返回 0。参数不合法返回 -22，找不到足够长的空闲段返回 -12。
+  */
+-int physical_alloc(uint32_t owner, uint64_t *out) {
+-    if (owner == 0 || out == NULL)
++int physical_alloc_run(uint32_t owner, size_t count, size_t alignment, uint64_t *out) {
++    if (owner == 0 || !out || !count || count > PAGE_COUNT || alignment < PAGE_BYTES)
+         return -22;
+ 
+-    /* 游标到达池尾就绕回开头，每个下标至多访问一次。 */
++    /* 游标可以绕回池首，每个候选起点至多试一次。连续页本身不能跨过池尾。 */
+     for (size_t checked = 0; checked < PAGE_COUNT; ++checked) {
+         size_t i = next;
+         next = (next + 1) % PAGE_COUNT;
+-        if (owners[i] != 0)
++        uint64_t pa = FIRST + i * PAGE_BYTES;
++        if (pa % alignment != 0 || count > PAGE_COUNT - i)
+             continue;
+ 
+-        uint64_t pa = FIRST + i * PAGE_BYTES;
+-        /* 先登记归属，再通过高半区的常驻地址清零，最后才交出物理地址。 */
+-        owners[i] = owner;
+-        memset(kernel_ptr(pa), 0, PAGE_BYTES);
++        /* 只读归属表。中途碰到占用页就换起点，前面数过的空闲页仍归页池。 */
++        size_t n = 0;
++        while (n < count && owners[i + n] == 0)
++            ++n;
++        if (n != count)
++            continue;
++
++        /* 整段都可用才改归属。高半区里对应的虚拟地址也连续。 */
++        for (n = 0; n < count; ++n)
++            owners[i + n] = owner;
++        memset(kernel_ptr(pa), 0, count * PAGE_BYTES);
++        /* 下一次从整段之后继续，避免逐张重查刚分出去的页。 */
++        next = (i + count) % PAGE_COUNT;
+         *out = pa;
+         return 0;
+     }
+@@ -76,18 +88,49 @@
+ }
+ 
+ /**
+- * @brief 归还已停止使用的一页，让下次分配先尝试它。
+- * @param pa 页首物理地址。
+- * @param owner 当前持有者的非零归属编号。
+- * @return 成功返回 0。地址或归属不合法返回 -22，不改记录。
++ * @brief 取一张已经清零的普通页，按页大小对齐。
++ * @param owner 新页的非零归属编号，归还或移交时需要用它核对。
++ * @param out 成功时接收页首物理地址，失败保留原值。
++ * @return 成功返回 0。编号为零或输出为空返回 -22，池中无空闲页返回 -12。
++ */
++int physical_alloc(uint32_t owner, uint64_t *out) {
++    /* 单页也是一段连续页。长度传一页，对齐参数则按字节传。 */
++    return physical_alloc_run(owner, 1, PAGE_BYTES, out);
++}
++
++/**
++ * @brief 整段核对完毕再释放，即使只有末页归属不符也保留全部页面。
++ * @param pa 第一张待归还页的页首物理地址。
++ * @param count 连续页数，至少一张，末页也要在池内。
++ * @param owner 每张页原有的非零编号。调用者须先停止对整段的访问。
++ * @return 成功返回 0。范围或归属不对返回 -22。
++ */
++int physical_free_run(uint64_t pa, size_t count, uint32_t owner) {
++    if (!count || !physical_owned(pa, owner))
++        return -22;
++    size_t first = index_of(pa);
++    if (count > PAGE_COUNT - first)
++        return -22;
++    /* 首页已由 physical_owned 检查。现在核对余下的页，期间不改变任何记录。 */
++    for (size_t n = 1; n < count; ++n)
++        if (owners[first + n] != owner)
++            return -22;
++    /* 标成空闲后旧指针立即失效，页内容留待下一次分配时清零。 */
++    for (size_t n = 0; n < count; ++n)
++        owners[first + n] = 0;
++    next = first;
++    return 0;
++}
++
++/**
++ * @brief 归还一张页，让下一次分配先尝试它。
++ * @param pa 不再使用的页首物理地址。
++ * @param owner 页当前的非零归属编号。
++ * @return 成功返回 0。地址非法、已释放或归属不符返回 -22。
+  */
+ int physical_free(uint64_t pa, uint32_t owner) {
+-    if (!physical_owned(pa, owner))
+-        return -22;
+-    /* 核对成功后才改游标和归属。数据留到下次分配时清零。 */
+-    next = index_of(pa);
+-    owners[next] = 0;
+-    return 0;
++    /* 归还一页也要核对所属者，不能只凭地址在池内就释放。 */
++    return physical_free_run(pa, 1, owner);
+ }
+ 
+ /**
+--- lab11/src/trap.c
++++ lab12/src/trap.c
+@@ -102,6 +102,10 @@
+     case OSLAB_SYS_SPAWN:
+         result = spawn(frame);
+         break;
++    case OSLAB_SYS_DISPLAY_SUBMIT:
++    case OSLAB_SYS_INPUT_READ:
++        result = graphics_syscall(frame);
++        break;
+     default:
+         result = -OSLAB_ENOSYS;
+         break;
+@@ -109,7 +113,8 @@
+ 
+     /* 换栈之前把返回值写入原来的帧。任务再被选中，汇编就从这里恢复 a0。 */
+     frame->x[10] = (uint64_t)result;
+-    if (number == OSLAB_SYS_YIELD)
++    /* 按键读取也让出一次，避免连续轮询的程序独占处理器。 */
++    if (number == OSLAB_SYS_YIELD || number == OSLAB_SYS_INPUT_READ)
+         task_yield_current();
+ }
+ 

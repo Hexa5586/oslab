@@ -1,0 +1,450 @@
+--- lab8/src/main.rs
++++ lab9-mount/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 先在同一任务中按顺序收发，再让两个任务互相等待。
++//! 先在内核里找到 cat 的前四个字节，再试 26 次换根。
+ 
+ extern crate alloc;
+ 
+@@ -15,6 +15,8 @@
+ mod elf_loader;
+ mod elf_validate;
+ mod kernel_api;
++mod minifs;
++mod minifs_user;
+ mod mq;
+ mod physical_pages;
+ pub mod pages {
+@@ -29,9 +31,6 @@
+ mod time;
+ mod trap;
+ mod uart;
+-mod teaching {
+-    include!(concat!(env!("OSLAB_TEACHING_DIR"), "/kernel-rust.rs"));
+-}
+ mod user_brk;
+ mod user_copy;
+ mod user_entry;
+@@ -64,16 +63,58 @@
+     runtime::oslab_kernel_panic()
+ }
+ 
+-/// 先查看消息的先后顺序，再让接收者先等待，由发送者唤醒它。
++unsafe extern "C" {
++    /// 链接脚本标出的课程内存盘首字节。挂载期间由文件系统独占这片内存。
++    static mut __ramdisk_start: u8;
++    /// 有效镜像的尾后地址，不包括内存盘预留区中尚未使用的部分。
++    static __ramdisk_used_end: u8;
++}
++
++/// 按链接脚本给出的有效长度挂载，成功返回 0。长度计算失败或镜像非法返回 -22。
++fn mount_course() -> i32 {
++    let start = &raw mut __ramdisk_start;
++    let end = &raw const __ramdisk_used_end as usize;
++    // 先做受检减法，防止颠倒的地址变成一个巨大的无符号长度。
++    let Some(len) = end.checked_sub(start as usize) else {
++        return -22;
++    };
++    unsafe { lab_api::oslab_minifs_mount(start.cast(), len as u64) }
++}
++
++/// 查目录中的 `cat`，打印返回码和文件长度。若有足够数据，再在本次挂载期间读出 ELF 的前四字节。
++fn show_cat() {
++    let mut p: *const u8 = core::ptr::null();
++    let mut n = 0u64;
++    let rc = unsafe {
++        lab_api::oslab_minifs_lookup(b"cat".as_ptr(), 3, &mut p, &mut n)
++    };
++    let _ = console::oslab_println!("cat lookup={} bytes={}", rc, n);
++    // 确认借到的区域至少覆盖四字节，才能临时构造切片。
++    if rc == 0 && !p.is_null() && n >= 4 {
++        let b = unsafe { core::slice::from_raw_parts(p, 4) };
++        let _ = console::oslab_println!(
++            "{:x} {:x} {:x} {:x}", b[0], b[1], b[2], b[3]
++        );
++    }
++}
++
++/// 借用课程内存盘，查出 cat 的前四个字节，再单独测试挂载和换根。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 先准备任务能暂停和恢复的环境，否则队列为空时接收者只能占着处理器等待。
++    // 这一步只从内核查目录。查到的指针借自镜像，必须在卸载前读完。
+     trap::install();
+     assert_eq!(unsafe { crate::pages::map_pool() }, 0);
+     sleep::start_production_preemption();
+-    unsafe { teaching::run("mq-fifo") }.expect("按顺序收信");
+-    unsafe { teaching::run("mq") }.expect("让接收方先等");
+-    unsafe { lab_api::oslab_judge_lab_8_testcase() };
++    let rc = mount_course();
++    let _ = console::oslab_println!("mount={}", rc);
++    if rc == 0 {
++        show_cat();
++        let rc = unsafe { lab_api::oslab_minifs_unmount() };
++        let _ = console::oslab_println!("unmount={}", rc);
++        assert_eq!(rc, 0);
++    }
++    assert_eq!(rc, 0);
++    unsafe { lab_api::oslab_judge_lab_9_group_mount_testcase() };
+     shutdown()
+ }
+ 
+--- /dev/null
++++ lab9-mount/src/minifs.rs
+@@ -0,0 +1,221 @@
++//! MiniFS 直接在借来的镜像上操作。每个文件项有 64 字节，最后 8 字节记录数据槽的起点和容量。
++//! 先只做挂载和查找。检查完所有槽以后，才能把文件位置交给调用者。
++
++use oslab_abi as abi;
++
++/// 镜像头的字节数。只有镜像至少有这么长，才能访问各个头字段。
++const HEADER: usize = abi::MINIFS_HEADER_SIZE as usize;
++/// 第 0 个文件项相对于镜像起点的字节偏移。
++const TABLE: usize = abi::MINIFS_ENTRY_TABLE_OFFSET as usize;
++/// 文件项表的步长，每个项固定占 64 字节，空项也计入。
++const ENTRY: usize = abi::MINIFS_ENTRY_SIZE as usize;
++/// 名称区上限，单位为字节。长度单独保存，满 48 字节仍能表示。
++const NAME: usize = abi::MINIFS_NAME_BYTES as usize;
++/// 数据区起点偏移和各槽容量的对齐单位，均为 4096 字节的整数倍。
++const ALIGN: usize = abi::MINIFS_DATA_ALIGNMENT as usize;
++
++// 下列偏移都从当前文件项的第 0 字节算起。
++/// 文件实际长度的起点，字段占 4 字节，以小端序记录字节数。
++const FILE_LENGTH: usize = 4;
++/// 名称区起点。有效长度由文件项第 1 字节给出，其余位置填零。
++const FILE_NAME: usize = 8;
++/// 槽起点字段的偏移。这里的 32 位数表示槽首相对于镜像首地址的字节偏移。
++const SLOT_OFFSET: usize = 56;
++/// 槽容量字段的偏移。这里的 32 位字节数决定该文件能增长到多大。
++const SLOT_CAPACITY: usize = 60;
++
++/// MiniFS 识别出的错误。挂载入口统一报告镜像无效，文件操作按错误种类选择错误号。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Error {
++    /// 头、填充、文件项状态或槽边界不符合格式，无法安全使用整张镜像。
++    Image,
++    /// 两个已用文件项有完全相同的名称，无法唯一确定文件位置。
++    Duplicate,
++    /// 名称的长度、字符或镜像中名称区的补零不符合格式。
++    Name,
++}
++
++/// 一次文件操作所用的镜像及布局。生命周期 `'a` 限定这份独占借用，镜像仍归挂载者所有。
++pub struct MiniFs<'a> {
++    /// 从头部到最后一个数据槽末尾的可写字节，修改会直接保留在这份镜像中。
++    pub(crate) image: &'a mut [u8],
++    /// 文件项总数，包含空项。合法槽号从 0 开始，小于 `count`。
++    pub(crate) count: usize,
++    /// 镜像头规定的普通槽容量，单位为字节。校验时核对它是否按页对齐。
++    pub(crate) ordinary_capacity: usize,
++}
++
++// 镜像可能不对齐，按字节读出小端整数。
++/// 从 `bytes` 的字节偏移 `at` 开始解码小端 16 位数。调用者先确认还剩两个可读字节。
++fn le16(bytes: &[u8], at: usize) -> u16 {
++    // 先取得恰好两个字节，再把切片转换成解码需要的定长数组。
++    u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap())
++}
++
++/// 从 `bytes` 中 `at` 处读取小端 32 位数，扩宽成 RV64 上可作下标的 `usize`。须有四个可读字节。
++fn le32(bytes: &[u8], at: usize) -> usize {
++    // 此处用偏移常量 FILE_LENGTH 的数值 4 作为宽度。切片长度确定，转换成四字节数组必定成功。
++    u32::from_le_bytes(bytes[at..at + FILE_LENGTH].try_into().unwrap()) as usize
++}
++
++/// 从 `bytes` 中 `at` 处读取小端 64 位数，返回镜像中的偏移或总长度。须有八个可读字节。
++fn le64(bytes: &[u8], at: usize) -> u64 {
++    // FILE_NAME 的数值为 8。这里取满八个字节，不要求原地址按 u64 对齐。
++    u64::from_le_bytes(bytes[at..at + FILE_NAME].try_into().unwrap())
++}
++
++/// 检查 `name` 整段字节是否可作文件名。长度为 1 到 48 字节，首字节只收 ASCII 字母或数字，
++/// 后面还允许点、下划线和短横线时返回 `true`。名称中不能包含 NUL。
++pub(crate) fn valid_name(name: &[u8]) -> bool {
++    // 逻辑与从左到右短路。空名称不会执行 name[0] 或 name[1..]。
++    !name.is_empty()
++        && name.len() <= NAME
++        && name[0].is_ascii_alphanumeric()
++        && name[1..]
++            .iter()
++            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
++}
++
++/// 把从零开始的槽号 `index` 换算为镜像内的文件项字节偏移。调用者先确认整张表有效且槽号在表内。
++fn entry_at(index: usize) -> usize {
++    // 第 0 项紧跟在镜像头后面。返回相对镜像起点的字节偏移，后面再用它截取切片。
++    TABLE + index * ENTRY
++}
++
++/// 从 `image` 的第 `index` 个文件项借出有效名称，跳过末尾补零。只传入已检查长度的已用项。
++fn used_name(image: &[u8], index: usize) -> &[u8] {
++    let at = entry_at(index);
++    // 第 1 字节给出名称长度。名称恰好填满整个字段时，末尾也没有额外的 NUL。
++    &image[at + FILE_NAME..at + FILE_NAME + image[at + 1] as usize]
++}
++
++impl<'a> MiniFs<'a> {
++    /// 按镜像头、项表、数据槽的顺序检查 `image`，全程不改动内容。
++    /// 成功返回独占这段内存的 `MiniFs`，由挂载入口决定何时替换原来的根。
++    /// 布局错误返回 `Image`，非法名称或重名分别返回 `Name`、`Duplicate`。
++    pub fn init(image: &'a mut [u8]) -> Result<Self, Error> {
++        // 先确认固定头完整，后面才可以直接取出各个小端字段和末尾的保留区。
++        if image.len() < HEADER {
++            return Err(Error::Image);
++        }
++        if image[..8] != abi::MINIFS_MAGIC
++            || u32::from(le16(image, 8)) != abi::MINIFS_VERSION
++            || le16(image, 10) as usize != HEADER
++            || le16(image, 12) as usize != ENTRY
++            || le16(image, 14) as usize != NAME
++            || le64(image, 24) != TABLE as u64
++            || image[48..64].iter().any(|byte| *byte != 0)
++        {
++            return Err(Error::Image);
++        }
++        // 总项数和普通槽容量来自镜像头，不能用课程镜像的固定项数推断这张表的大小。
++        let count = le32(image, 16);
++        let ordinary_capacity = le32(image, 20);
++        if count == 0 || ordinary_capacity < ALIGN || ordinary_capacity % ALIGN != 0 {
++            return Err(Error::Image);
++        }
++
++        // 先算表的末尾，再向上对齐。表后、数据区前的填充也属于这份镜像。
++        let table_end = count
++            .checked_mul(ENTRY)
++            .and_then(|bytes| TABLE.checked_add(bytes))
++            .ok_or(Error::Image)?;
++        let data = table_end.checked_add(ALIGN - 1).ok_or(Error::Image)? / ALIGN * ALIGN;
++        // 以实际切片长度为边界独立算出数据区位置，再与头部声明比对。核对完才能读取填充。
++        if data > image.len()
++            || le64(image, 32) != data as u64
++            || le64(image, 40) != image.len() as u64
++        {
++            return Err(Error::Image);
++        }
++        if image[table_end..data].iter().any(|byte| *byte != 0) {
++            return Err(Error::Image);
++        }
++
++        // next 是下一槽应该开始的位置。每走一项都向前推进该项自己的容量。
++        let mut next = data;
++        for index in 0..count {
++            let at = entry_at(index);
++            let entry = &image[at..at + ENTRY];
++            let start = le32(entry, SLOT_OFFSET);
++            let capacity = le32(entry, SLOT_CAPACITY);
++            // 起点必须紧接前一槽，不能留下空洞或与之重叠。用 checked_add 防止末地址回绕。
++            if start != next || capacity < ALIGN || capacity % ALIGN != 0 {
++                return Err(Error::Image);
++            }
++            next = start.checked_add(capacity).ok_or(Error::Image)?;
++            if next > image.len() {
++                return Err(Error::Image);
++            }
++            // 空闲项仍有固定的数据槽。只要求前 56 字节归零，最后 8 字节继续标明槽的位置和容量。
++            if entry[0] == abi::MINIFS_ENTRY_STATE_FREE as u8 {
++                if entry[..SLOT_OFFSET].iter().any(|byte| *byte != 0) {
++                    return Err(Error::Image);
++                }
++                continue;
++            }
++            // 后续查找会直接按文件长度截取数据，这里先保证它不会越过本槽末尾。
++            if entry[0] != abi::MINIFS_ENTRY_STATE_USED as u8
++                || entry[2..4].iter().any(|byte| *byte != 0)
++                || le32(entry, FILE_LENGTH) > capacity
++            {
++                return Err(Error::Image);
++            }
++            // 先验证长度再创建切片。比较文件名时只看有效字节，名称区其余位置必须为零。
++            let length = entry[1] as usize;
++            if length == 0
++                || length > NAME
++                || !valid_name(&entry[FILE_NAME..FILE_NAME + length])
++                || entry[FILE_NAME + length..SLOT_OFFSET]
++                    .iter()
++                    .any(|byte| *byte != 0)
++            {
++                return Err(Error::Name);
++            }
++            // 前面各项的名称长度都已查过，逐项比较就能发现重名。
++            for prior in 0..index {
++                if image[entry_at(prior)] == abi::MINIFS_ENTRY_STATE_USED as u8
++                    && used_name(image, prior) == &entry[FILE_NAME..FILE_NAME + length]
++                {
++                    return Err(Error::Duplicate);
++                }
++            }
++        }
++
++        // 每个槽都在镜像内还不够。最后一个槽后面也不能多出字节。
++        if next != image.len() {
++            return Err(Error::Image);
++        }
++        Ok(Self {
++            image,
++            count,
++            ordinary_capacity,
++        })
++    }
++
++    /// 在当前根中查找 `name`。非法名称返回 `Err(Error::Name)`，合法但不存在返回 `Ok(None)`，
++    /// 找到则返回 `Ok(Some(index))`，其中 `index` 是槽号，空槽也占编号。
++    fn find(&self, name: &[u8]) -> Result<Option<usize>, Error> {
++        if !valid_name(name) {
++            return Err(Error::Name);
++        }
++        // 只比较已用项。切片相等要求长度和内容全部相同，cat 不会匹配 cat-notes。
++        Ok((0..self.count).find(|&index| {
++            self.image[entry_at(index)] == abi::MINIFS_ENTRY_STATE_USED as u8
++                && used_name(self.image, index) == name
++        }))
++    }
++
++    /// 按 `name` 借用镜像内的文件内容，返回切片的有效期受当前借用限制。
++    /// 名称非法返回 `Err(Error::Name)`，查无此项返回 `Ok(None)`，空文件则返回包含空切片的 `Ok(Some(...))`。
++    pub fn lookup(&self, name: &[u8]) -> Result<Option<&[u8]>, Error> {
++        let Some(index) = self.find(name)? else {
++            return Ok(None);
++        };
++        let at = entry_at(index);
++        // 用实际文件长度截取。即使底层槽中还存有文件缩短前的旧字节，调用者也看不到它们。
++        let start = le32(self.image, at + SLOT_OFFSET);
++        let length = le32(self.image, at + FILE_LENGTH);
++        Ok(Some(&self.image[start..start + length]))
++    }
++}
+--- /dev/null
++++ lab9-mount/src/minifs_user.rs
+@@ -0,0 +1,131 @@
++//! 由内核挂载和查找。下一步才会接收用户态传来的文件名。
++
++use crate::minifs::MiniFs;
++use crate::runtime::KernelCell;
++use oslab_abi as abi;
++
++/// 用户和内核接口共用的文件名上限，按字节计。合法名称不含终止符。
++const NAME_MAX: usize = abi::MINIFS_NAME_BYTES as usize;
++
++/// 内核保留的挂载信息。镜像内存由挂载者提供，只在每次访问时临时借出可写切片。
++struct MountedImage {
++    /// 镜像在内核中的首地址，卸载或成功换根后不再通过这个地址访问旧镜像。
++    address: usize,
++    /// 经过挂载检查的完整镜像字节数，包含头部、表、对齐填充和所有数据槽。
++    bytes: usize,
++    /// 已经核对过表边界的文件项总数，包含空项。
++    count: usize,
++    /// 镜像头规定的普通槽容量，单位为字节，个别槽可以有不同的容量。
++    ordinary_capacity: usize,
++}
++
++/// 全内核共享的当前根。开机或卸载后为 `None`，挂载成功才写入新的布局。
++static ROOT: KernelCell<Option<MountedImage>> = KernelCell::new(None);
++
++/// 在一次操作里独占当前根。将临时的 `MiniFs` 交给 `action`，原样返回其结果。
++/// 未挂载时返回 `Err(ENOENT)`，不会调用 `action`。闭包结束前不能再次借根或切换任务，
++/// 返回值 `T` 不能借用本次操作创建的切片。
++pub(crate) fn with_root<T>(
++    action: impl FnOnce(&mut MiniFs<'_>) -> Result<T, i64>,
++) -> Result<T, i64> {
++    ROOT.with(|root| {
++        let mounted = root.as_ref().ok_or(abi::ENOENT)?;
++        // 挂载约定保证内存仍然有效。只在本轮操作中借出切片，闭包结束就归还。
++        let image =
++            unsafe { core::slice::from_raw_parts_mut(mounted.address as *mut u8, mounted.bytes) };
++        // 沿用挂载时的检查结果。整个调用期间持有 ROOT，别的操作不能同时替换这份布局。
++        let mut fs = MiniFs {
++            image,
++            count: mounted.count,
++            ordinary_capacity: mounted.ordinary_capacity,
++        };
++        action(&mut fs)
++    })
++}
++
++/// 把 `image` 起始的 `image_bytes` 个字节挂为可写根。成功返回 0，原根随之失效。
++/// 空指针、长度或地址越界、镜像格式错误均返回 `-EINVAL` 并保留原来的根。
++///
++/// # Safety
++/// 非空的 `image` 须指向同一分配内连续、已初始化、可读写的 `image_bytes` 字节，挂载期间保持有效。
++/// 换根前须等文件操作结束。挂载后，在内核独占镜像时，其他代码不得同时访问这段内存。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_minifs_mount(image: *mut u8, image_bytes: u64) -> i32 {
++    // 切片长度不能超过 isize 的正数范围，且起点加长度不能回绕。实际内存的有效性由挂载者保证。
++    if image.is_null()
++        || image_bytes > isize::MAX as u64
++        || image.addr().checked_add(image_bytes as usize).is_none()
++    {
++        return -abi::EINVAL as i32;
++    }
++    // 按上面的范围和挂载者的承诺构造临时切片，先让 MiniFs 校验所有项，失败时还没碰 ROOT。
++    let bytes = unsafe { core::slice::from_raw_parts_mut(image, image_bytes as usize) };
++    let Ok(fs) = MiniFs::init(bytes) else {
++        return -abi::EINVAL as i32;
++    };
++
++    // 前面的检查都只看新镜像。到这里才准备好替换原来的根。
++    let mounted = MountedImage {
++        address: image as usize,
++        bytes: image_bytes as usize,
++        count: fs.count,
++        ordinary_capacity: fs.ordinary_capacity,
++    };
++    ROOT.with(|root| *root = Some(mounted));
++    0
++}
++
++/// 解除内核对当前镜像的借用。镜像归挂载者，内核不释放内存。始终返回 0，重复卸载也成功。
++#[unsafe(no_mangle)]
++pub extern "C" fn oslab_minifs_unmount() -> i32 {
++    // 只丢弃地址和布局。先前借出的文件指针随本次卸载失效。
++    ROOT.with(|root| *root = None);
++    0
++}
++
++/// 按 `name` 指向的 `name_bytes` 个字节查找文件。成功返回 0，将只读起点写入 `out_file`，实际字节数写入 `out_bytes`。
++/// 参数非法返回 `-EINVAL`，未挂载或无此文件返回 `-ENOENT`。任一输出指针为空时两个位置都不写，
++/// 否则失败时分别写入空指针和 0。空文件查找成功，其长度同样为 0。
++///
++/// # Safety
++/// 非空的 `name` 在合法长度下须指向连续可读的名称字节。两个非空输出位置须对齐且可写。
++/// 名称和输出位置须彼此独立，并与内核独占的镜像分离。返回的指针只可在文件未被修改、
++/// 根未被替换或卸载时按返回长度读取，且不能与内核对镜像的独占访问重叠。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_minifs_lookup(
++    name: *const u8,
++    name_bytes: u64,
++    out_file: *mut *const u8,
++    out_bytes: *mut u64,
++) -> i32 {
++    if out_file.is_null() || out_bytes.is_null() {
++        return -abi::EINVAL as i32;
++    }
++    // 两个输出位置均已过非空检查，可按调用约定写入。先清空，后面的失败分支就不会留下旧结果。
++    unsafe {
++        out_file.write(core::ptr::null());
++        out_bytes.write(0);
++    }
++    if name_bytes == 0 || name_bytes > NAME_MAX as u64 || name.is_null() {
++        return -abi::EINVAL as i32;
++    }
++    // 长度已限制到名称区可容纳的范围，调用方保证这段内核内存连续可读。
++    let name = unsafe { core::slice::from_raw_parts(name, name_bytes as usize) };
++    // 有无挂载只影响能不能找到文件，不能把非法名称误报成文件不存在。
++    if !crate::minifs::valid_name(name) {
++        return -abi::EINVAL as i32;
++    }
++    with_root(|fs| {
++        let file = fs
++            .lookup(name)
++            .map_err(|_| abi::EINVAL)?
++            .ok_or(abi::ENOENT)?;
++        // 这里只把地址和长度复制给调用者。切片借用随闭包结束，底层内存仍由挂载者保管。
++        unsafe {
++            out_file.write(file.as_ptr());
++            out_bytes.write(file.len() as u64);
++        }
++        Ok(())
++    })
++    .map_or_else(|e| -e as i32, |_| 0)
++}

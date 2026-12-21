@@ -1,0 +1,184 @@
+--- /dev/null
++++ lab1/src/diagnostic.rs
+@@ -0,0 +1,8 @@
++//! 报告关机失败的错误码或 panic 时的行号。
++
++/// 把无符号数 `value` 以十进制追加到当前行，例如打印错误号的绝对值。
++/// 这里不换行，调用者还可以接着写文件名或其他字段。
++pub fn decimal(value: usize) {
++    // 错误处理路径只尝试输出，打印失败时不再触发第二次错误。
++    let _ = crate::console::oslab_print!("{}", value);
++}
+--- lab0/src/main.rs
++++ lab1/src/main.rs
+@@ -1,20 +1,88 @@
+ #![no_std]
+-//! 启动记录打印完后，我们在内核入口请求关机。
++//! 收、发和排空串口，只需要看同一个寄存器里的三个位。
+ 
++extern crate alloc;
++
++use core::panic::PanicInfo;
++pub use oslab_abi as abi;
++pub use oslab_console as console;
+ pub use oslab_kernel_heap as heap;
+ pub use oslab_runtime as runtime;
++pub use oslab_sbi as sbi;
+ 
+-/// 启动汇编的最后一条日志打印完，立即请求固件正常关机。
+-#[unsafe(no_mangle)]
+-pub extern "C" fn oslab_main() -> ! {
+-    // 两个零分别选择关机和正常原因。只有请求未生效才会继续执行下面的停机路径。
+-    let _ = oslab_sbi::oslab_sbi_system_reset(0, 0);
++mod diagnostic;
++#[path = "../../../lib/lab_api.rs"]
++pub mod lab_api;
++#[path = "../../../config/platform.rs"]
++pub mod platform;
++mod uart;
++
++/// 把 `text` 的 UTF-8 字节依次送往串口。一个汉字可以占多个字节，函数不会自动换行。
++fn uart_write(text: &str) {
++    // 用字节切片保留 UTF-8 的原始编码，串口无需识别字符边界。
++    uart::write(text.as_bytes());
++}
++
++/// 等串口移出最后一个字节，保证紧接着关机也不会丢掉尾部日志。
++fn uart_flush() {
++    // 等待的是发送线路完全空闲，而非刚好又能写入一个字节。
++    uart::flush();
++}
++
++/// 先排空输出再请固件关机。只有请求失败才会继续打印错误号的绝对值，并进入停机路径。
++fn shutdown() -> ! {
++    uart_flush();
++    // 请求正常关机。能执行到下一行说明固件已经返回，下面保留错误码供排查。
++    let result = sbi::oslab_sbi_system_reset(0, 0);
++    uart_write("OSLAB_SHUTDOWN_RETURNED error=");
++    diagnostic::decimal(result.error.unsigned_abs());
++    uart_write("\n");
++    uart_flush();
+     runtime::oslab_kernel_panic()
+ }
+ 
+-/// 还没有串口驱动。遇到 panic 就请框架停机。
++/// 用串口的收发与排空操作完成第一次整组测试，然后关机。
++#[unsafe(no_mangle)]
++pub extern "C" fn oslab_main() -> ! {
++    // 测试会主动提供输入。先调用它，再排空线路，避免最后一行还在串口里就断电。
++    unsafe { lab_api::oslab_judge_lab_1_testcase() };
++    shutdown()
++}
++
++/// 给 C 接口发送一个原始字节 `byte`。等到串口能接收再写，不负责补换行。
++#[unsafe(no_mangle)]
++extern "C" fn oslab_uart_put(byte: u8) {
++    // C 已把参数缩到一个字节，这里不用字符转换，也不添加行尾。
++    uart::put(byte);
++}
++
++/// 把一次试读换成 C 接口的整数结果。有数据时返回 0 至 255，否则返回 -1。
++/// 收到零字节时是 `Some(0)`，不能和无输入的 `None` 混在一起。
++#[unsafe(no_mangle)]
++extern "C" fn oslab_uart_try_get() -> i32 {
++    // 先把无符号字节扩成 i32，再给 None 留出负值，0xff 就不会误报成无输入。
++    uart::try_get().map(i32::from).unwrap_or(-1)
++}
++
++/// 供 C 调用者等待串口排空。保持寄存器空时最后几位可能还在线路上。
++#[unsafe(no_mangle)]
++extern "C" fn oslab_uart_flush() {
++    // 复用同一份线路状态检查，C 和 Rust 调用者都要等最后一位移出。
++    uart::flush();
++}
++
++/// 不可恢复的错误会到这里。若 `info` 带有源码位置，先打印文件和行号，再关机。
++/// 打印路径不依赖用户态任务，以便在调度器还没有启动时也能报告故障。
+ #[panic_handler]
+-fn panic(_: &core::panic::PanicInfo) -> ! {
+-    // 这个阶段还没有串口输出路径，直接进入运行时提供的停机入口。
+-    runtime::oslab_kernel_panic()
++fn panic(info: &PanicInfo) -> ! {
++    uart_write("OSLAB_REFERENCE_KERNEL_PANIC");
++    // 并非每条 panic 信息都带源码位置。没有位置时仍输出标记，继续关机。
++    if let Some(location) = info.location() {
++        uart_write(" at=");
++        uart_write(location.file());
++        uart_write(":");
++        diagnostic::decimal(location.line() as usize);
++    }
++    uart_write("\n");
++    shutdown()
+ }
+--- /dev/null
++++ lab1/src/uart.rs
+@@ -0,0 +1,69 @@
++//! UART 的偏移量按字节计。偏移 0 读写共用，读一次就取走一个字节。
++
++use core::arch::asm;
++
++/// 发送保持寄存器。对偏移 0 写一个字节，设备会把它排到发送端。
++const UART_THR: usize = 0;
++/// 接收缓冲寄存器。对同一偏移 0 的读操作会取走队首的一个字节。
++const UART_RBR: usize = 0;
++/// 线路状态寄存器相对串口基址的字节偏移。多次查询不会取走数据。
++const UART_LSR: usize = 5;
++
++/// 状态第 0 位。为 1 表示至少有一个可读字节，收到的值可以是 0。
++const UART_LSR_DR: u8 = 1 << 0;
++/// 状态第 5 位。发送保持寄存器已空，可以写下一个字节，线路仍可能忙。
++const UART_LSR_THRE: u8 = 1 << 5;
++/// 状态第 6 位。保持寄存器和移位寄存器都已空，关机前要等到这一位。
++const UART_LSR_TEMT: u8 = 1 << 6;
++
++/// 把寄存器的字节偏移 `offset` 加到已映射的串口基址上，返回设备指针。
++/// 本模块只用偏移 0 和 5，实际读写时必须让处理器访问设备。
++fn register(offset: usize) -> *mut u8 {
++    // 这里按字节偏移。若先转成多字节指针再相加，访问的寄存器就会错位。
++    (super::platform::UART0_BASE as usize + offset) as *mut u8
++}
++
++/// 等待发送端可以接收下一个字节，再原样写入 `byte`。
++/// 返回时这个字节可能还在移出，关机前另用 `flush` 确认。
++pub(super) fn put(byte: u8) {
++    unsafe {
++        // 设备随时会改变状态。每轮都重新读，不能把第一次的结果留在寄存器里反复判断。
++        while core::ptr::read_volatile(register(UART_LSR)) & UART_LSR_THRE == 0 {
++            asm!("nop", options(nomem, nostack, preserves_flags));
++        }
++        core::ptr::write_volatile(register(UART_THR), byte);
++    }
++}
++
++/// 按顺序发送 `bytes` 中的所有字节。遇到零不截断，换行不额外补回车，空切片不访问设备。
++pub(super) fn write(bytes: &[u8]) {
++    // 模式中的 & 取出一个字节值，put 接收这个值而非它的地址。
++    for &byte in bytes {
++        put(byte);
++    }
++}
++
++/// 等待最后一个字节全部移出，然后排好设备访问和后续操作的先后次序。
++pub(super) fn flush() {
++    unsafe {
++        while core::ptr::read_volatile(register(UART_LSR)) & UART_LSR_TEMT == 0 {
++            asm!("nop", options(nomem, nostack, preserves_flags));
++        }
++        // 前面的串口访问必须先完成，才能让后面的关机请求生效。
++        asm!("fence iorw, iorw", options(nostack, preserves_flags));
++    }
++}
++
++/// 立即试读一次。没有输入返回 `None`，有输入返回 `Some(字节)` 并消费它。
++/// 例如接收了一个零字节，返回的仍是 `Some(0)`。
++pub(super) fn try_get() -> Option<u8> {
++    unsafe {
++        // 读线路状态不会取走接收字节。确认有数据以后，才在下方读一次 RBR。
++        let status = core::ptr::read_volatile(register(UART_LSR));
++        if status & UART_LSR_DR == 0 {
++            None
++        } else {
++            Some(core::ptr::read_volatile(register(UART_RBR)))
++        }
++    }
++}

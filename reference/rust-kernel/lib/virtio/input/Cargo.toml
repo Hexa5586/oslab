@@ -1,0 +1,14 @@
+[package]
+name = "oslab-virtio-input"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+virtio-drivers = { path = "../vendor/virtio-drivers", default-features = false, features = ["alloc"] }
+
+[features]
+default = []
+
+[lib]
+path = "src/lib.rs"

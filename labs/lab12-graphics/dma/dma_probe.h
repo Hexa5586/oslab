@@ -1,0 +1,7 @@
+/* 在内核里调用整组检查，或单独试分配和设备完成。 */
+#ifndef OSLAB_PUBLIC_DMA_PROBE_H
+#define OSLAB_PUBLIC_DMA_PROBE_H
+void oslab_judge_lab_12_group_dma_testcase(void);
+void oslab_judge_lab_12_case_graphics_dma_alignment_translation_oom_testcase(void);
+void oslab_judge_lab_12_case_graphics_dma_device_completion_reuse_testcase(void);
+#endif

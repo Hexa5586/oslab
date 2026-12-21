@@ -1,0 +1,22 @@
+[package]
+name = "lifecycle-rust-child"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "lifecycle-rust-child"
+path = "src/main.rs"
+
+[[bin]]
+name = "lifecycle-rust-owner"
+path = "src/owner.rs"
+
+[dependencies]
+oslab-app = { path = "../../../../user/rust/lib/app" }
+
+[workspace]
+
+[profile.release]
+panic = "abort"

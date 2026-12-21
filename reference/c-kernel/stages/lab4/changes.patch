@@ -1,0 +1,38 @@
+--- lab3/src/main.c
++++ lab4/src/main.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 用实验四的页表进入 U 态。每个短程序结束后都要回到内核调用处。
++ * @brief 先数清普通页，再把它们用于用户数据和页表。
+  */
+ 
+ #include "kernel.h"
+@@ -63,12 +63,14 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 在能创建用户页表后验证第一次从用户态陷入、处理并返回内核。 */
++/** @brief 检查物理页和 Sv39 的内核操作。依赖输入等待的用户程序留到 lab4-abi。 */
+ _Noreturn void oslab_main(void) {
+-    /* 准备陷阱入口与物理页映射。用户代码发出 exit 后，内核要沿保存的调用链返回。 */
++    /* 这次只调用两组内核检查，尚未接入阻塞输入，报告里的用户态记录要到后续阶段才有。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+-    oslab_judge_lab_3_testcase();
++    oslab_judge_lab_4_group_physical_pages_testcase();
++    oslab_judge_lab_4_group_sv39_testcase();
++    oslab_printf("[实验四] 已调用物理页组和 Sv39 组。实验七做完后，换到 lab4-abi 补验输入。\n");
+     kernel_shutdown();
+ }
+--- lab3/src/trap.c
++++ lab4/src/trap.c
+@@ -53,7 +53,7 @@
+  * @param frame 汇编保存在内核栈上的现场。处理后汇编从同一份帧中取得返回位置与寄存器。
+  */
+ void oslab_trap_dispatch(struct trap_frame *frame) {
+-    /* 从这里到 user_entry.c，看看退出时为什么能回到原来的调用者。 */
++    /* 执行短程序的陷阱先交给 user_entry.c。 */
+     if (user_handle_trap(frame))
+         return;
+     /* 最高位为 1 表示中断，低位的 5 表示 S 态时钟。这里先取消它，保留原 sepc。 */

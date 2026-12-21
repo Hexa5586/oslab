@@ -1,0 +1,38 @@
+--- lab7/src/main.c
++++ lab4-abi/src/main.c
+@@ -1,10 +1,9 @@
+ /** @file
+- * @brief 先让任务主动让出处理器，再让时钟打断计算，最后观察一个任务睡眠时另一个怎样继续。
++ * @brief 能等待串口输入以后，重新运行实验四，包括两次用户态的坏地址检查。
+  */
+ 
+ #include "kernel.h"
+ #include <pages-c.h>
+-#include <kernel-c.h>
+ 
+ /** @brief 按内存顺序把一段字节送到串口。
+  * @param bytes 至少有 length 字节可读的缓冲区，遇到零字节仍继续。
+@@ -64,20 +63,14 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 依次观察主动让出、时钟抢占和定时唤醒，最后运行调度测试。 */
++/** @brief 有了实验七的等待与唤醒后，重新运行实验四的完整入口。 */
+ _Noreturn void oslab_main(void) {
+-    /* 第一对任务主动让出，随后才启用定时抢占。这样能分辨是谁把处理器交给下一个任务。 */
++    /* 启用正常调度后，读输入的任务才能等到数据，再经系统调用返回用户态。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+-    if (teaching_run("yield"))
+-        kernel_fail("两个任务分别让出处理器失败");
+     /* 下面的任务可以因时钟中断暂时离开处理器。 */
+     timer_start();
+-    if (teaching_run("timer"))
+-        kernel_fail("时钟打断计算失败");
+-    if (teaching_run("sleep"))
+-        kernel_fail("等候 200 毫秒失败");
+-    oslab_judge_lab_7_testcase();
++    oslab_judge_lab_4_testcase();
+     kernel_shutdown();
+ }

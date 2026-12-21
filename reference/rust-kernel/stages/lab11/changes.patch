@@ -1,0 +1,57 @@
+--- lab10/src/main.rs
++++ lab11/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 让 files 留下 notes。接下来可以在 shell 中启动 cat 来读这个文件。
++//! 综合测试结束后，挂载另一份供串口交互的课程镜像。
+ 
+ extern crate alloc;
+ 
+@@ -30,12 +30,12 @@
+ mod memory_api;
+ mod syscall;
+ mod task;
++mod teaching {
++    include!(concat!(env!("OSLAB_TEACHING_DIR"), "/kernel-rust.rs"));
++}
+ mod time;
+ mod trap;
+ mod uart;
+-mod teaching {
+-    include!(concat!(env!("OSLAB_TEACHING_DIR"), "/kernel-rust.rs"));
+-}
+ mod user_brk;
+ mod user_copy;
+ mod user_entry;
+@@ -68,21 +68,25 @@
+     runtime::oslab_kernel_panic()
+ }
+ 
+-/// 检查按名启动和子任务完成通知，随后进入能运行 cat 的交互环境。
++/// 检查一连串应用的运行和资源回收，再启动可交互的 shell。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 前台任务等待输入或子任务时要交出处理器，先启用调度再启动程序。
++    // 从同一内核连续启动多个程序，才能发现上一个任务遗留的页、消息或输入归属。
+     trap::install();
+     assert_eq!(unsafe { crate::pages::map_pool() }, 0);
+     sleep::start_production_preemption();
+-    unsafe { lab_api::oslab_judge_lab_10_testcase() };
++    unsafe { lab_api::oslab_judge_lab_11_testcase() };
+     // 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。
+     unsafe { lab_api::oslab_judge_lab_9_group_extensions_testcase() };
+     resources::mount_course();
+-    // 这次创建的 notes 要留给 shell 中的 cat。
+-    unsafe { teaching::run("files") }.expect("创建 notes");
++    // 测试已经结束。用普通的文件调用把 play 放进本次开机的镜像。
++    if unsafe { teaching::run("install-play") }.is_err() {
++        uart_write("没能装入 play，仍可以使用 shell 的其他命令。\n");
++    }
+     stdio::set_stdin_owner(0).expect("撤销原来的前台指定");
+-    uart_write("[实验十] 出现 shell 提示符后输入 cat notes 读文件，输入 exit 关机。\n");
++    uart_write(
++        "[实验十一] 出现 shell 提示符后输入 editor notes 新建文件，回到 shell 后输入 exit 关机。\n"
++    );
+     uart_write("OSLAB_REFERENCE_KERNEL_READY\n");
+     resources::run_shell()
+ }

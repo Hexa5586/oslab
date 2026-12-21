@@ -1,0 +1,79 @@
+/** @file
+ * @brief 让 files 留下 notes。接下来可以在 shell 中启动 cat 来读这个文件。
+ */
+
+#include "kernel.h"
+#include <pages-c.h>
+
+/** @brief 按内存顺序把一段字节送到串口。
+ * @param bytes 至少有 length 字节可读的缓冲区，遇到零字节仍继续。
+ * @param length 要发送的字节数，传 0 时不读取缓冲区。
+ */
+void uart_write(const void *bytes, size_t length) {
+    /* 用字节指针前进，循环次数由长度决定，内容无需以零结尾。 */
+    const uint8_t *p = bytes;
+    for (size_t i = 0; i < length; i++)
+        oslab_uart_put(p[i]);
+}
+
+/** @brief 轮询发送保持寄存器，有位置后放入一个字节。
+ * @param byte 原样写给设备的 8 位值。返回时线路上可能仍在发送前一个字节。
+ */
+void oslab_uart_put(uint8_t byte) {
+    volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)OSLAB_UART0_BASE;
+    /* 偏移 5 是线路状态寄存器。第 5 位为 1，允许再写一个字节。 */
+    while ((uart[5] & 0x20) == 0)
+        __asm__ volatile("nop");
+    uart[0] = byte;
+}
+
+/** @brief 查询一次线路状态，有数据才读接收寄存器。
+ * @return 取出的字节值为 0 至 255。没有新字节时返回 -1，不在这里等待。
+ */
+int32_t oslab_uart_try_get(void) {
+    volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)OSLAB_UART0_BASE;
+    /* 第 0 位为 1 才读偏移 0。读一次就取走一个字节。 */
+    return (uart[5] & 1) != 0 ? (int32_t)uart[0] : -1;
+}
+
+/** @brief 阻塞到保持寄存器和移位寄存器都空。最后几位抵达线路之前不能请求关机。 */
+void oslab_uart_flush(void) {
+    volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)OSLAB_UART0_BASE;
+    /* 线路状态第 6 位表示最后一个字节已经送完，单看第 5 位会提前返回。 */
+    while ((uart[5] & 0x40) == 0)
+        __asm__ volatile("nop");
+}
+
+/** @brief 关中断，等串口排空，再请求固件正常关机。即使固件意外返回也不再执行实验代码。 */
+_Noreturn void kernel_shutdown(void) {
+    /* 停止接收新的中断，防止刚刚排空串口又有中断处理函数输出。 */
+    irq_off();
+    oslab_uart_flush();
+    (void)oslab_sbi_system_reset(0, 0);
+    for (;;)
+        __asm__ volatile("wfi");
+}
+
+/** @brief 打印不可恢复的错误并关机。
+ * @param message 以零结尾的原因说明，打印结束前必须一直可读。
+ */
+_Noreturn void kernel_fail(const char *message) {
+    /* 把原因放在关机前打印，kernel_shutdown 会等这行文字全部送完。 */
+    oslab_printf("[C阶段参考] 内核错误：%s\n", message);
+    kernel_shutdown();
+}
+
+/** @brief 检查按名启动和子任务完成通知，随后进入能运行 cat 的交互环境。 */
+_Noreturn void oslab_main(void) {
+    /* 前台任务等待输入或子任务时要交出处理器，先启用调度再启动程序。 */
+    trap_install();
+    if (teaching_map_pool() != 0)
+        kernel_fail("请在启动页表上、开中断之前映射页池");
+    /* 下面的任务可以因时钟中断暂时离开处理器。 */
+    timer_start();
+    oslab_judge_lab_10_testcase();
+    /* 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。 */
+    oslab_judge_lab_9_group_extensions_testcase();
+    oslab_printf("[实验十] 出现 shell 提示符后输入 cat notes 读文件，输入 exit 关机。\n");
+    services_run_shell();
+}

@@ -1,0 +1,12 @@
+[package]
+name="minifs-rust-workload"
+version="0.1.0"
+edition="2024"
+[[bin]]
+name="minifs-rust-workload"
+path="rust_workload.rs"
+[dependencies]
+oslab-app={path="../../../user/rust/lib/app"}
+[workspace]
+[profile.release]
+panic="abort"

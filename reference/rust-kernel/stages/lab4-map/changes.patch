@@ -1,0 +1,1395 @@
+--- lab4-pages/src/main.rs
++++ lab4-map/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 先把页池映到高地址，分两张页写入 A、B，再归还第一页。
++//! 仍在 S 态。换一次根表，在两个空间里读同一地址，再试一次跨页写。
+ 
+ extern crate alloc;
+ 
+@@ -18,9 +18,12 @@
+ mod uart;
+ mod trap;
+ mod physical_pages;
+-mod pages {
++pub mod pages {
+     include!(concat!(env!("OSLAB_TEACHING_DIR"), "/pages-rust.rs"));
+ }
++mod sv39;
++mod memory_api;
++mod user_copy;
+ 
+ /// 把 `text` 的 UTF-8 字节依次送往串口。一个汉字可以占多个字节，函数不会自动换行。
+ fn uart_write(text: &str) {
+@@ -45,17 +48,124 @@
+     uart_flush();
+     runtime::oslab_kernel_panic()
+ }
+-
+-/// 先让内核能访问物理页池，再单独观察两页的分配、写入和归还。
++use core::{ffi::c_void, ptr};
++use lab_api::{oslab_space_copy_in as read_bytes, oslab_space_copy_out as write_bytes};
++
++/// 在相同地址写入两个字母，检查 `a` 和 `b` 各自读到自己的内容。
++///
++/// # Safety
++/// 两个句柄都必须存活，并分别在 0x20000 映射独立、可读写的用户页。
++unsafe fn compare_spaces(a: *mut c_void, b: *mut c_void) {
++    let mut first = lab_api::OslabMapping {
++        physical: 0,
++        permissions: 0,
++        page_bytes: 0
++    };
++    let mut second = first;
++    unsafe {
++        assert_eq!(lab_api::oslab_space_lookup(a, 0x20000, &mut first), 0);
++        assert_eq!(lab_api::oslab_space_lookup(b, 0x20000, &mut second), 0);
++    }
++    assert_ne!(first.physical, second.physical);
++
++    let (x, y) = (b'A', b'B');
++    let (mut p, mut q) = (0u8, 0u8);
++    // 两个空间都访问同一个虚拟地址，回读的字节取决于传入的空间句柄。
++    let counts = unsafe {
++        [
++            write_bytes(a, 0x20000, (&raw const x).cast(), 1),
++            write_bytes(b, 0x20000, (&raw const y).cast(), 1),
++            read_bytes(a, (&raw mut p).cast(), 0x20000, 1),
++            read_bytes(b, (&raw mut q).cast(), 0x20000, 1),
++        ]
++    };
++    assert_eq!(counts, [1; 4]);
++    let _ = console::oslab_println!("A 读到 {}，B 读到 {}", p as char, q as char);
++    assert_eq!((p, q), (x, y));
++}
++
++/// 尝试从 0x20ffe 跨页覆盖四字节，检查失败后第一页末尾仍为 AB。
++///
++/// # Safety
++/// `a` 必须是有效空间，首页面尾已写入 AB，第二页缺失或只读。
++unsafe fn try_blocked_write(a: *mut c_void) {
++    // 前两个字节落在可写页，但后两个不可写。复制失败必须保留原来的 AB。
++    let rc = unsafe { write_bytes(a, 0x20ffe, b"WXYZ".as_ptr().cast(), 4) };
++    assert_eq!(rc, -14);
++    let mut first = [0u8; 2];
++    assert_eq!(
++        unsafe { read_bytes(a, first.as_mut_ptr().cast(), 0x20ffe, 2) },
++        2
++    );
++    assert_eq!(&first, b"AB");
++    let _ = console::oslab_println!(
++        "跨页失败 {}，前两个字节仍是 {}{}",
++        rc,
++        first[0] as char,
++        first[1] as char
++    );
++}
++
++/// 用同一笔写入对照下一页缺失、只读、可写三种结果。
++///
++/// # Safety
++/// `a` 必须仍可独占操作，0x20000 可写且 0x21000 未映射。返回时两页可写。
++unsafe fn cross_page(a: *mut c_void) {
++    unsafe {
++        assert_eq!(write_bytes(a, 0x20ffe, b"AB".as_ptr().cast(), 2), 2);
++        let _ = console::oslab_println!("第二页缺失");
++        try_blocked_write(a);
++
++        assert_eq!(lab_api::oslab_space_map_zeroed_range(a, 0x21000, 1, 9), 0);
++        let _ = console::oslab_println!("第二页只读");
++        try_blocked_write(a);
++
++        // 撤销后页归调用者。现在用可写权限把原页再交给 A。
++        let mut pa = 0;
++        assert_eq!(lab_api::oslab_space_unmap(a, 0x21000, &mut pa), 0);
++        assert_eq!(lab_api::oslab_space_map(a, 0x21000, pa, 11), 0);
++        assert_eq!(write_bytes(a, 0x20ffe, b"WXYZ".as_ptr().cast(), 4), 4);
++    }
++    let mut bytes = [0u8; 4];
++    assert_eq!(
++        unsafe { read_bytes(a, bytes.as_mut_ptr().cast(), 0x20ffe, 4) },
++        4
++    );
++    assert_eq!(&bytes, b"WXYZ");
++    let _ = console::oslab_println!("补上可写页后读到 {}", core::str::from_utf8(&bytes).unwrap());
++}
++
++/// 建立两份地址空间，分别检查切换、相同虚拟地址的隔离和跨页复制。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 内核用高地址别名写页面。建立别名只打通访问路径，不会替调用者分配页面。
++    // 先运行物理页和坏指针的内核侧检查。后面的两个空间用于观察地址翻译与权限。
+     trap::install();
+-    assert_eq!(unsafe { pages::map_pool() }, 0);
++    assert_eq!(unsafe { crate::pages::map_pool() }, 0);
++    // 下面只在单核关中断时使用两个句柄，最后都在启动页表上销毁。
++    let (mut a, mut b) = (ptr::null_mut(), ptr::null_mut());
+     unsafe {
+-        pages::try_pages(physical_pages::kernel_ptr);
+         lab_api::oslab_judge_lab_4_group_physical_pages_testcase();
+-    }
++        // 只检查内核里的复制。还不需要 sret 或用户态 read。
++        lab_api::oslab_judge_lab_4_case_vm_bad_pointer_testcase();
++
++        assert_eq!(lab_api::oslab_space_create(&mut a), 0);
++        assert_eq!(lab_api::oslab_space_create(&mut b), 0);
++
++        // 换到 A 之后，内核栈、代码和串口仍应可用。
++        assert_eq!(lab_api::oslab_space_activate(a), 0);
++        uart_write("已切到 A");
++        assert_eq!(lab_api::oslab_space_destroy(a), -16);
++        assert_eq!(lab_api::oslab_space_activate(ptr::null_mut()), 0);
++        uart_write("，回到内核根\n");
++
++        assert_eq!(lab_api::oslab_space_map_zeroed_range(a, 0x20000, 1, 11), 0);
++        assert_eq!(lab_api::oslab_space_map_zeroed_range(b, 0x20000, 1, 11), 0);
++        compare_spaces(a, b);
++        cross_page(a);
++        assert_eq!(lab_api::oslab_space_destroy(b), 0);
++        assert_eq!(lab_api::oslab_space_destroy(a), 0);
++    }
++    assert_eq!(trap::count(), 0);
+     shutdown()
+ }
+ 
+@@ -94,6 +204,5 @@
+         diagnostic::decimal(location.line() as usize);
+     }
+     uart_write("\n");
+-    assert_eq!(trap::count(), 0);
+     shutdown()
+ }
+--- /dev/null
++++ lab4-map/src/memory_api.rs
+@@ -0,0 +1,297 @@
++//! C 调用者只保存句柄。建好地址空间后把 Box 的地址交出去，销毁成功后再取回 Box。
++
++use crate::{
++    lab_api::OslabMapping as Mapping,
++    physical_pages as pages,
++    sv39::{activate_boot, Error, Permissions, Space},
++    user_copy,
++};
++use alloc::boxed::Box;
++use core::ffi::c_void;
++
++/// 将页表操作返回的 `e` 换成 C 接口的负错误码。
++/// 可预期的缺页、冲突、内存不足分别报告，表结构和分配器内部异常统一返回 -5。
++pub(crate) fn error(e: Error) -> i32 {
++    // 根据错误含义区分调用者能处理的条件。没有物理页和虚拟地址缺项是两种情况。
++    match e {
++        Error::NoPage => -12,
++        Error::NotMapped => -2,
++        Error::AlreadyMapped => -17,
++        Error::ActiveRoot => -16,
++        Error::WrongOwner => -1,
++        Error::ForeignTable | Error::Allocator(_) => -5,
++        _ => -22,
++    }
++}
++
++/// 把用户复制错误 `e` 翻译成负错误码。地址溢出返回 -75，无法访问用户区返回 -14，
++/// 已经验证成功的映射在复制途中失效则返回 -5。
++fn copy_error(e: user_copy::Error) -> i32 {
++    // 这里直接返回负数，与系统调用内部先传递正 errno 的写法分开。
++    match e {
++        user_copy::Error::Overflow => -75,
++        user_copy::Error::Fault => -14,
++        user_copy::Error::Internal => -5,
++    }
++}
++
++/// 把句柄临时借成一个可修改的 Space。
++/// `handle` 是创建空间时交出的指针。空句柄返回 -22，其余返回生命周期为 `'a` 的可变引用。
++///
++/// # Safety
++/// 非空指针必须对齐并确实来自有效的空间对象。裸指针本身不记录 `'a` 的长短。
++/// 调用者保证返回的引用在使用期间独占。这段时间不得释放或移动对象。
++unsafe fn object<'a>(handle: *mut c_void) -> Result<&'a mut Space, i32> {
++    // 空地址可以转为参数错误。非空指针是否仍指向有效空间，要由调用者保证。
++    unsafe { handle.cast::<Space>().as_mut().ok_or(-22) }
++}
++
++/// 需要返回错误码的操作走这里。成功传回 0。
++/// 对 `handle` 指向的空间执行 `action`。空句柄返回 -22，闭包失败返回其给出的负错误码。
++///
++/// # Safety
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。
++pub(crate) unsafe fn apply(
++    handle: *mut c_void,
++    action: impl FnOnce(&mut Space) -> Result<(), i32>,
++) -> i32 {
++    // 句柄无效时 and_then 不执行 action。最后只把成功的空元组换成接口规定的 0。
++    unsafe { object(handle) }
++        .and_then(action)
++        .map_or_else(|e| e, |_| 0)
++}
++
++/// 在输出位置写下新空间的句柄。
++/// `out` 指向接收句柄的变量。成功返回 0，调用者负责以后销毁这个空间。
++/// 空指针返回 -22，建表失败返回负错误码。失败时保留原输出。
++///
++/// # Safety
++/// 非空的输出指针必须对齐、可写，且不与空间对象重叠。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_create(out: *mut *mut c_void) -> i32 {
++    if out.is_null() {
++        return -22;
++    }
++    match Space::new() {
++        Ok(object) => {
++            // into_raw 交出指针并停止自动释放。只有销毁成功才能用 from_raw 收回一次。
++            unsafe { out.write(Box::into_raw(object).cast()) };
++            0
++        }
++        Err(e) => error(e),
++    }
++}
++
++/// 把调用者的物理页交给空间。建表失败时还回原来的页。
++/// 将 `pa` 指定的普通物理页映到 `handle` 所指空间的用户虚拟页首 `va`，保留原数据。
++/// `flags` 使用接口的 R、W、X、U 位。成功返回 0，非法参数或归属不符返回 -22，
++/// 地址已占用返回 -17，建表所需物理页不足返回 -12。
++///
++/// # Safety
++/// `pa` 若有效且归调用者持有，须结束对该页的其他访问。成功后不能继续用原指针。
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_map(
++    handle: *mut c_void,
++    va: u64,
++    pa: u64,
++    flags: u64,
++) -> i32 {
++    unsafe {
++        apply(handle, |obj| {
++            let flags = Permissions::from_flags(flags).ok_or(-22)?;
++            let owner = obj.owner();
++            // 先验证权限，再更改归属。空间内部要核对根页号，避免重复映射同一张物理页。
++            pages::transfer(pa as usize, pages::Owner::Kernel, owner).map_err(|_| -22)?;
++            if let Err(e) = obj.map_user_page(va as usize, pa as usize, flags) {
++                // 即使目标页已有映射也要还原旧归属。还原失败说明页池记录已不一致。
++                pages::transfer(pa as usize, owner, pages::Owner::Kernel)
++                    .expect("无法把物理页还给调用者");
++                return Err(error(e));
++            }
++            Ok(())
++        })
++    }
++}
++
++/// 撤销成功后把页交还给调用者，写出页首物理地址。
++/// `handle` 指定来源空间，`va` 是用户虚拟页首。成功将物理页首写入 `out` 并返回 0。
++/// 参数无效返回 -22，无对应用户映射返回 -2。失败时保留原输出。
++///
++/// # Safety
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。非空的输出指针必须对齐、可写，且不与空间对象重叠。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_unmap(handle: *mut c_void, va: u64, out: *mut u64) -> i32 {
++    if out.is_null() {
++        return -22;
++    }
++    unsafe {
++        apply(handle, |obj| {
++            let pa = obj.unmap_user_page(va as usize).map_err(error)?;
++            // 撤下叶项并同步后再移交页，全部成功才把物理地址发布给调用者。
++            pages::transfer(pa, obj.owner(), pages::Owner::Kernel).map_err(|_| -5)?;
++            out.write(pa as u64);
++            Ok(())
++        })
++    }
++}
++
++/// 查地址时保留页内偏移。将 PTE 中的 R、W、X 移回接口使用的低三位。
++/// 在 `handle` 所指的空间翻译虚拟地址 `va`，成功把物理地址、权限和页大小写入 `out`，返回 0。
++/// 缺项返回 -2，参数无效返回 -22，页表异常返回 -5。查到设备页时权限中不含 U。
++///
++/// # Safety
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。非空的输出指针必须对齐、可写，且不与空间对象重叠。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_lookup(
++    handle: *mut c_void,
++    va: u64,
++    out: *mut Mapping,
++) -> i32 {
++    if out.is_null() {
++        return -22;
++    }
++    unsafe {
++        apply(handle, |obj| {
++            // 问号先传播查表错误，再把没有映射的 None 换成 -2，确保错误路径不触碰 out。
++            let t = obj.lookup_user(va as usize).map_err(error)?.ok_or(-2)?;
++            out.write(Mapping {
++                physical: t.physical as u64,
++                permissions: (t.permissions.bits() >> 1) as u64 | if t.user { 8 } else { 0 },
++                page_bytes: 4096,
++            });
++            Ok(())
++        })
++    }
++}
++
++/// 以页为单位建立一段初值为零的用户映射。
++/// 在 `handle` 所指空间从虚拟页首 `va` 起分配 `count` 页，统一使用接口权限 `flags`。
++/// 成功返回 0。页数为 0 也要检查句柄和权限。无效参数、冲突或内存不足返回负值，
++/// 中途失败只撤销本次新增的映射。
++///
++/// # Safety
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_map_zeroed_range(
++    handle: *mut c_void,
++    va: u64,
++    count: u64,
++    flags: u64,
++) -> i32 {
++    unsafe {
++        apply(handle, |obj| {
++            let flags = Permissions::from_flags(flags).ok_or(-22)?;
++            // 权限已换成硬件位号。由页表层统一检查整个范围、分配和回滚。
++            obj.map_user_range_atomic(va as usize, count as usize, flags)
++                .map_err(error)
++        })
++    }
++}
++
++/// 内部复制函数成功返回 ()。这里换成 C 调用者要的字节数。
++/// `handle` 指定用户空间，`va` 是用户起点，`buffer` 是内核一端，`len` 是字节数。
++/// `to_user` 为真时写向用户，反向时读取用户页。空复制只检查句柄，成功返回 `len`。
++/// 空指针用法错误返回 -22，长度或地址溢出返回 -75，用户区间无法访问返回 -14。
++///
++/// # Safety
++/// 建立切片时 `buffer` 涵盖的字节应已初始化，属于一块连续分配，且不与空间描述对象重叠。
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。非空的内核缓冲区覆盖指定范围，按方向可读或可写，不与用户页重叠。
++unsafe fn copy(handle: *mut c_void, buffer: *mut u8, va: u64, len: u64, to_user: bool) -> i64 {
++    let result = (|| {
++        let obj = unsafe { object(handle) }?;
++        if len == 0 {
++            return Ok(0);
++        }
++        // 切片的总字节数不能超过 isize 的正上限。
++        if len > isize::MAX as u64 {
++            return Err(-75);
++        }
++        if buffer.is_null() {
++            return Err(-22);
++        }
++        // 两个分支各自构造方向匹配的切片。写用户时内核源只需共享借用。
++        if to_user {
++            let bytes = unsafe { core::slice::from_raw_parts(buffer, len as usize) };
++            user_copy::copy_out(obj, va as usize, bytes).map_err(copy_error)?;
++        } else {
++            let bytes = unsafe { core::slice::from_raw_parts_mut(buffer, len as usize) };
++            user_copy::copy_in(obj, va as usize, bytes).map_err(copy_error)?;
++        }
++        Ok(len as i64)
++    })();
++    // 把闭包里问号传回的负 i32 错误码扩成 i64，保持原来的符号。
++    result.unwrap_or_else(i64::from)
++}
++
++/// 从用户页读出字节，写入内核缓冲区。
++/// `handle` 提供源空间，从用户地址 `va` 读取 `len` 字节到 `out`。全段都满足 U、R 才复制。
++/// 成功返回字节数，空复制不访问数据。参数、溢出或用户访问错误返回负值，不改目的区。
++///
++/// # Safety
++/// 构造可变字节切片时，缓冲区须位于同一块分配内，字节已初始化，且不与空间描述对象重叠。
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。非空的 out 提供独占、可写的 len 字节，不与用户页重叠。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_copy_in(
++    handle: *mut c_void,
++    out: *mut u8,
++    va: u64,
++    len: u64,
++) -> i64 {
++    // false 选择从用户页读入内核缓冲区，用户一侧需要读权限。
++    unsafe { copy(handle, out, va, len, false) }
++}
++
++/// 把内核缓冲区的内容写进用户页。
++/// `handle` 提供目标空间。从 `source` 向用户地址 `va` 写入 `len` 字节，整段都须满足 U、W。
++/// 成功返回字节数，空复制不访问数据。参数、溢出或用户访问错误返回负值，不改目的区。
++///
++/// # Safety
++/// 源字节须已初始化，位于同一块分配内，且不与空间描述对象重叠。
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。非空的 source 提供可读的 len 字节，不与用户页重叠。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_copy_out(
++    handle: *mut c_void,
++    va: u64,
++    source: *const u8,
++    len: u64,
++) -> i64 {
++    // true 选择向用户空间写。去掉裸指针的 const 是为了复用签名，实际只读内核源。
++    unsafe { copy(handle, source.cast_mut(), va, len, true) }
++}
++
++/// 传空指针时切回启动页表，传有效句柄时使用对应的根。
++/// `handle` 决定目标根，操作完成返回 0。换根后同步本 hart 的翻译，仍在 S 态执行。
++///
++/// # Safety
++/// 新根须继续映射正在使用的内核代码、栈和数据。
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。切换后要保留新根。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_activate(handle: *mut c_void) -> i32 {
++    // 启动根没有 Space 句柄，直接由链接符号取得其物理地址。
++    if handle.is_null() {
++        unsafe { activate_boot() };
++    } else {
++        match unsafe { object(handle) } {
++            Ok(space) => unsafe { space.activate() },
++            Err(e) => return e,
++        }
++    }
++    0
++}
++
++/// 先检查能否销毁。仍在使用的空间要保留句柄，不能提前取回 Box。
++/// 回收 `handle` 所指空间成功返回 0。空句柄返回 -22，根仍在使用返回 -16，失败时保留句柄。
++///
++/// # Safety
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。成功返回后不能再使用旧句柄。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_destroy(handle: *mut c_void) -> i32 {
++    let rc = unsafe { apply(handle, |obj| obj.release_pages().map_err(error)) };
++    if rc != 0 {
++        return rc;
++    }
++    // 私有页和根都已归还。最后释放保存 Space 对象的那块内核堆内存。
++    unsafe { drop(Box::from_raw(handle.cast::<Space>())) };
++    0
++}
+--- lab4-pages/src/physical_pages.rs
++++ lab4-map/src/physical_pages.rs
+@@ -1,97 +1,189 @@
+-//! 先只分给调用者。引入用户页表后，再区分页表页和各个空间的数据页。
++//! 页池里每张页占一格。None 表示空闲，Some 记下谁可以使用或归还这张页。
+ 
+ use crate::runtime::KernelCell;
+ 
+-/// 可分配区域的首个物理地址，对应下标 0。
+-const FIRST: usize = 0x8602_3000;
+-/// 可分配区域的物理地址上界，最后一页从 `END - PAGE_SIZE` 开始。
+-const END: usize = 0x9000_0000;
+-/// 以 4 KiB 为单位分配和归还，常量的单位是字节。
+-const PAGE_SIZE: usize = 4096;
+-/// 普通页池中能容纳的整页数，也是使用记录的长度。
+-const PAGE_COUNT: usize = (END - FIRST) / PAGE_SIZE;
++/// 普通页池的起始物理地址，池内第 0 页从这里开始。
++pub const FIRST: usize = 0x8602_3000;
++/// 页池的物理地址上界，最后一页从 `END - PAGE_SIZE` 开始。
++pub const END: usize = 0x9000_0000;
++/// 本内核的分配和映射单位，按字节计。4 KiB 对应 12 位页内偏移。
++pub const PAGE_SIZE: usize = 4096;
++/// 物理区间 `FIRST..END` 包含的整页数，也是归属表的长度。
++pub const PAGE_COUNT: usize = (END - FIRST) / PAGE_SIZE;
+ 
+-/// 这一步只记录页是否已分配。启动时 BSS 已清零，所有页都空闲。
++/// 一张已分配物理页的归属。归还和移交都要比对，空闲另用 `None` 表示。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Owner {
++    /// 分给内核接口调用者的普通页，可由它释放或交给用户空间。
++    Kernel,
++    /// 用来存放 Sv39 表项的页，查表时据此核实下级指针。
++    PageTable,
++    /// 用户数据页。携带所属空间的根页号，两个仍存活的空间不会共用同一编号。
++    User(u32),
++}
++
++/// 页池拒绝请求的原因。合法分配请求遇到空闲页不足时单独返回 `Ok(None)`。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Error {
++    /// 传入的物理地址没有指向页首。
++    Unaligned,
++    /// 页首物理地址在普通页池的范围之外。
++    OutsideInventory,
++    /// 当前归属与预期不符，或该类页不能借给请求方。
++    NotOwned,
++}
++
++/// 全局页池的管理记录。这里存放每张页的状态，实际数据仍在对应的物理页中。
+ struct Pool {
+-    /// 第 i 格为真表示物理地址 `FIRST + i * PAGE_SIZE` 对应的页仍在用。
+-    used: [bool; PAGE_COUNT],
++    /// 下标 i 对应 `FIRST + i * PAGE_SIZE`。空闲时为 `None`，分配后记下唯一持有者。
++    owners: [Option<Owner>; PAGE_COUNT],
+     /// 下一次从哪个下标开始搜索。这里可能仍有占用页，需要查表确认。
+     next: usize,
+ }
+ 
+ /// 开机时所有页空闲。每次用 `with` 独占操作归属表，借用期间不可再进入页池。
+ static POOL: KernelCell<Pool> = KernelCell::new(Pool {
+-    used: [false; PAGE_COUNT],
++    owners: [None; PAGE_COUNT],
+     next: 0,
+ });
+ 
+-/// `pages::map_pool` 给每张普通页保留了 S 态专用的高地址映射。
+-/// `pa` 是物理页首，合法时返回高半区指针。越界或不对齐返回空指针，取得地址不代表页已分配。
++/// 把物理页首 `pa` 转成从零开始的池内下标。
++/// 未对齐返回 `Unaligned`，超出页池返回 `OutsideInventory`，两种情况都不访问归属表。
++fn index(pa: usize) -> Result<usize, Error> {
++    // 先校验再做无符号减法，避免低于 FIRST 的地址回绕成很大的下标。
++    if pa % PAGE_SIZE != 0 {
++        return Err(Error::Unaligned);
++    }
++    if !(FIRST..END).contains(&pa) {
++        return Err(Error::OutsideInventory);
++    }
++    Ok((pa - FIRST) / PAGE_SIZE)
++}
++
++/// 沿用 `pages::map_pool` 建立的常驻映射。取到地址后还要查页归谁。
++/// `pa` 是按页对齐的物理地址，合法时返回高半区的页首指针，越界或未对齐返回空指针。
++/// 归还这张页以后，即使映射仍在也不能继续使用旧指针。
+ pub fn kernel_ptr(pa: u64) -> *mut u8 {
+     let pa = pa as usize;
+-    if !(FIRST..END).contains(&pa) || pa % PAGE_SIZE != 0 {
++    if index(pa).is_err() {
+         return core::ptr::null_mut();
+     }
+     // 启动时已经把整池映射到高半区。这里加固定偏移，不需要临时切换当前根。
+     (pa + 0xffff_ffbf_8000_0000) as *mut u8
+ }
+ 
+-/// 成功把已清零的页首物理地址写入 `physical` 并返回 0。空输出或地址转换失败返回 -22。
+-/// 从上次停下的地方继续。绕一圈还没找到就保留输出原值，返回 -12。
+-///
+-/// # Safety
+-/// 单核关中断，页池已映射。非空的 `physical` 必须指向对齐、可写的内核变量。
+-#[unsafe(no_mangle)]
+-pub unsafe extern "C" fn oslab_page_alloc(physical: *mut u64) -> i32 {
+-    if physical.is_null() {
+-        return -22;
+-    }
+-
++/// 给 `owner` 分配一张清零的页，成功返回 `Ok(Some(页首物理地址))`。
++/// 最多找一圈。全部用完时返回 `Ok(None)`，输出物理地址的责任留给外层的 C 接口。
++pub fn allocate(owner: Owner) -> Result<Option<usize>, Error> {
+     POOL.with(|pool| {
+         // 游标按页池总数取模，每个候选起点最多试一次。
+         for _ in 0..PAGE_COUNT {
+             let i = pool.next;
+             pool.next = (i + 1) % PAGE_COUNT;
+-            if pool.used[i] {
++            if pool.owners[i].is_some() {
+                 continue;
+             }
+ 
+-            let pa = (FIRST + i * PAGE_SIZE) as u64;
+-            let page = kernel_ptr(pa);
+-            if page.is_null() {
+-                return -22;
+-            }
+-            pool.used[i] = true;
+-
+-            // 这张页已经归调用者，清空它，再把页首物理地址交出去。
+-            unsafe {
+-                page.write_bytes(0, PAGE_SIZE);
+-                physical.write(pa);
+-            }
+-            return 0;
++            let pa = FIRST + i * PAGE_SIZE;
++            pool.owners[i] = Some(owner);
++            // 所有根共享高半区的 S 态映射。这张页刚分给我们，还没有别人在使用。
++            unsafe { kernel_ptr(pa as u64).write_bytes(0, PAGE_SIZE) };
++            return Ok(Some(pa));
+         }
+-        -12
++        Ok(None)
+     })
+ }
+ 
+-/// 归还持有的物理页首 `pa`，成功返回 0。未对齐、越界或重复归还返回 -22。
+-/// 先验证页首地址，再做无符号减法。重复归还不改变记录。
++/// 归还页首物理地址为 `pa` 的一页，须由 `owner` 持有且已经停止使用。
++/// 成功返回 `Ok(())`，下一次分配先试刚归还的这一页。地址或归属错误时返回错误，保留原记录。
++pub fn release(pa: usize, owner: Owner) -> Result<(), Error> {
++    let i = index(pa)?;
++    POOL.with(|pool| {
++        if pool.owners[i] != Some(owner) {
++            return Err(Error::NotOwned);
++        }
++        // 这里只清归属，页里的旧内容留到下一次分配时再清零。
++        pool.owners[i] = None;
++        pool.next = i;
++        Ok(())
++    })
++}
++
++/// 检查整段用户地址时只查归属，不需要先借走页面。
++/// 物理页首 `pa` 合法且当前登记为 `owner` 时返回 `Ok(())`，否则返回地址或归属错误。
++/// 这只反映检查的时刻，调用者仍须保证后续使用期间页不会换主。
++pub fn check_owner(pa: usize, owner: Owner) -> Result<(), Error> {
++    let i = index(pa)?;
++    POOL.with(|pool| {
++        // 比较完整的 Owner，包含用户页所属的根页号。
++        if pool.owners[i] != Some(owner) {
++            return Err(Error::NotOwned);
++        }
++        Ok(())
++    })
++}
++
++/// 只借出页表页或用户页。闭包返回前不再进页池、不切换任务。
++/// 核对页首物理地址 `pa` 与 `owner`，把整页的独占字节数组交给 `action` 处理一次。
++/// 成功返回闭包给出的 `T`。地址或归属检查失败时不调用闭包，返回相应错误。
++/// 闭包不能把借到的引用带出函数，也不能再调用会借用同一页池的操作。
++pub fn with_owned<T>(
++    pa: usize,
++    owner: Owner,
++    action: impl FnOnce(&mut [u8; PAGE_SIZE]) -> T,
++) -> Result<T, Error> {
++    let i = index(pa)?;
++    POOL.with(|pool| {
++        // 调用者持有的普通页可能正通过裸指针使用，不能再借出第二个可变引用。
++        if !matches!(owner, Owner::PageTable | Owner::User(_)) || pool.owners[i] != Some(owner) {
++            return Err(Error::NotOwned);
++        }
++        // KernelCell 保证这期间不能再从同一张表借出物理页。
++        let page = kernel_ptr(pa as u64).cast::<[u8; PAGE_SIZE]>();
++        Ok(action(unsafe { &mut *page }))
++    })
++}
++
++/// 只改归属。若先归还再分配，清零时就会抹掉刚写入的指令。
++/// 物理页首 `pa` 确实归 `from` 时改记为 `to`，成功返回 `Ok(())`。
++/// 地址错误或归属不符时返回错误，保留原记录。
++pub(crate) fn transfer(pa: usize, from: Owner, to: Owner) -> Result<(), Error> {
++    let i = index(pa)?;
++    POOL.with(|pool| {
++        // 先核对旧记录，防止从空闲页或别的空间直接取得所有权。
++        if pool.owners[i] != Some(from) {
++            return Err(Error::NotOwned);
++        }
++        pool.owners[i] = Some(to);
++        Ok(())
++    })
++}
++
++/// 为接口调用者申请一个零页。成功将页首物理地址写入 `out` 并返回 0。
++/// 空指针返回 -22，无空闲页返回 -12，分配器内部错误返回 -5。
+ ///
+ /// # Safety
+-/// 单核关中断。成功归还后，调用者不能再访问这张页。
++/// 非空的 out 必须可写入一个对齐的 u64。失败时保留原值。
+ #[unsafe(no_mangle)]
+-pub unsafe extern "C" fn oslab_page_free(pa: u64) -> i32 {
+-    let pa = pa as usize;
+-    if !(FIRST..END).contains(&pa) || pa % PAGE_SIZE != 0 {
++pub unsafe extern "C" fn oslab_page_alloc(out: *mut u64) -> i32 {
++    if out.is_null() {
+         return -22;
+     }
+-    let i = (pa - FIRST) / PAGE_SIZE;
+-    POOL.with(|pool| {
+-        // 只有已分配的页才能回到空闲状态，旧数据在下一次分配时再清零。
+-        if !pool.used[i] {
+-            return -22;
++    match allocate(Owner::Kernel) {
++        Ok(Some(pa)) => {
++            // 到这里才写输出，空闲页耗尽时调用者仍能看到原值。
++            unsafe { out.write(pa as u64) };
++            0
+         }
+-        pool.used[i] = false;
+-        0
+-    })
++        Ok(None) => -12,
++        Err(_) => -5,
++    }
+ }
++
++/// 归还调用者持有的普通页。传入页首物理地址 `pa`，成功返回 0，之后不可再访问。
++/// 地址错误、重复归还或仍属于某个空间时返回 -22。已映射的页需要先撤销映射。
++#[unsafe(no_mangle)]
++pub extern "C" fn oslab_page_free(pa: u64) -> i32 {
++    // 公开调用只可归还内核持有的普通页。把内部归属错误转换为接口约定的 -22。
++    release(pa as usize, Owner::Kernel).map_or(-22, |_| 0)
++}
+--- /dev/null
++++ lab4-map/src/sv39.rs
+@@ -0,0 +1,557 @@
++//! 给每个空间一张根页表。先跟着 walk 找到一张页，再读 unmap_user_page，看怎样原路回去。
++//!
++//! 一张表有 512 项，每项 8 字节，正好占一张 4 KiB 页。虚拟地址的低 39 位按
++//! 9、9、9、12 位分成四段，依次选根表项、中间项、叶项和页内字节。
++//! 例如 `0x20ffe` 的三级下标为 0、0、32，偏移为 `0xffe`。再往后两个字节
++//! 就到了下一张虚拟页，须重新查表，物理地址未必也只相差两个字节。
++
++use crate::physical_pages::{self as pages, Owner};
++use alloc::boxed::Box;
++use core::arch::asm;
++
++unsafe extern "C" {
++    /// 链接脚本标出的启动根页表高地址。取地址后按 RV64 的 8 字节表项读取。
++    static __boot_page_tables_start: u8;
++}
++
++/// 有效位。为零时查表在此结束，该虚拟地址没有映射。
++const V: usize = 1;
++/// 读权限。读取用户数据还要核对 U 位。
++const R: usize = 2;
++/// 写权限。Sv39 要求可写页同时可读。
++const W: usize = 4;
++/// 执行权限，决定是否允许从这张页取指。
++const X: usize = 8;
++/// 用户访问位。S 态时钟和串口映射把它留为零。
++const U: usize = 16;
++/// 访问位。建立叶项时预置，本内核不跟踪首次访问。
++const A: usize = 64;
++/// 脏位。对可写页预置，不再追踪哪些页发生过写入。
++const D: usize = 128;
++/// 读写执行位的掩码。合法有效项中三位全零表示下级指针，否则表示叶项。
++const LEAF: usize = R | W | X;
++/// 物理页号占 44 位。在 satp 中从位 0 开始，在页表项中从位 10 开始。
++const PPN: usize = (1usize << 44) - 1;
++
++/// 用户虚拟地址下界，包含此地址。低于它的地址（包括空指针）不能用来建用户页。
++pub(crate) const USER_START: usize = 0x10000;
++/// 给时钟和串口保留的两张页。每个空间都按原地址映射，只准 S 态使用。
++pub(crate) const DEVICE_PAGES: [usize; 2] = [
++    crate::platform::RTC_BASE as usize,
++    crate::platform::UART0_BASE as usize,
++];
++/// 用户虚拟地址上界，不包含此地址。非空区间的最后一个字节必须比它小。
++pub(crate) const USER_END: usize = 0x3fff_ff0000;
++
++/// 建表、查表和销毁时的错误。接口层再按具体操作将其转换为负错误码。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Error {
++    /// 地址越界、页首未对齐、区间回绕，或一页装不下传入的数据。
++    InvalidAddress,
++    /// 物理页没有登记在目标根页号名下，不能用它建立用户映射。
++    WrongOwner,
++    /// 目标已有叶项，可能是已有用户页，也可能是预留的 S 态设备页。
++    AlreadyMapped,
++    /// 撤销时没有对应的用户叶项。没有 U 位的设备页也按此处理。
++    NotMapped,
++    /// 查到的页不归页表使用，或表项结构违反本内核只建 4 KiB 页的约定。
++    ForeignTable,
++    /// 页池中已没有可分配的页，可能缺数据页，也可能缺下级页表。
++    NoPage,
++    /// 保留物理页池在分配、借页或归还时报告的具体错误。
++    Allocator(pages::Error),
++    /// 本 hart 仍在使用待销毁的根，须先切走，才能释放它。
++    ActiveRoot,
++}
++
++/// 只保存 R、W、X。是否可供 U 态访问另查 U 位。
++/// 内层 `u8` 已经使用硬件位号，可以和 V、U 等标志直接组合。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Permissions(u8);
++
++impl Permissions {
++    /// 接口用低三位表示 R、W、X。PTE 的第 0 位给了 V，三位权限要左移一位。
++    /// `bits` 是接口权限，位 3 必须为 U。含未知位、缺 U、无访问权限或可写不可读时
++    /// 返回 `None`。成功返回按硬件位号排布的权限，U 位由建立用户叶项时补上。
++    pub(crate) fn from_flags(bits: u64) -> Option<Self> {
++        // 先取接口的低三位。其余位中只允许表示用户访问的位 3。
++        let access = bits & 7;
++        if bits & !15 != 0 || bits & 8 == 0 || access == 0 {
++            return None;
++        }
++        // Sv39 不接受可写却不可读的叶项。
++        if access & 2 != 0 && access & 1 == 0 {
++            return None;
++        }
++        Some(Self((access << 1) as u8))
++    }
++
++    /// 取出 `self` 中按硬件位号排布的 R、W、X，返回值不含 V 和 U。
++    pub const fn bits(self) -> u8 {
++        // 接口权限放在低三位，此处只取出它们，写入硬件表项时才移动位号。
++        self.0
++    }
++}
++
++/// 查询单个虚拟字节得到的翻译快照。修改映射后要重新查询，结果本身不持有物理页。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Translation {
++    /// 对应字节的物理地址，已经带上原虚拟地址的页内偏移。
++    pub physical: usize,
++    /// 叶项里的读、写、执行权限，使用页表的位号。
++    pub permissions: Permissions,
++    /// 叶项是否置 U。查到设备页时这里是 false，调用者必须据此拒绝用户访问。
++    pub user: bool,
++}
++
++/// 查表时只读 pte 就能继续向下。要回头改这一项，还得留下表地址和下标。
++#[derive(Clone, Copy, Default)]
++struct PathEntry {
++    /// 本项所在页表的物理页首，用来找回表所在的那一页。
++    table: usize,
++    /// 该项在表内的下标，取值为 0 到 511。
++    slot: usize,
++    /// 读取时的完整表项。清零后还可以据此取回原来指向的页。
++    pte: usize,
++}
++
++/// 以根页表的物理页首地址区分各个空间。
++pub struct Space {
++    /// 这个空间独占的根页表物理地址，装入 satp 时须换成页号。
++    pub(crate) root: usize,
++}
++
++/// 跳过 12 位页内偏移。第 0、1、2 级各取 9 位。
++/// 从虚拟地址 `va` 取出 `level` 对应的表内下标，结果在 0 到 511 之间。
++/// 传 2 查根表，1 查中间表，0 查叶项所在表。
++pub(crate) fn vpn(va: usize, level: usize) -> usize {
++    // 去掉 12 位页内偏移，再为每个更低的层级跳过九位。掩码 511 只保留本级下标。
++    (va >> (12 + level * 9)) & 511
++}
++
++/// 物理页号在 PTE 中从第 10 位开始，在物理地址中从第 12 位开始。
++/// 由本内核生成的 `pte` 取出物理页首。结果既可以指向下级表，也可以指向数据页。
++pub(crate) fn table_physical(pte: usize) -> usize {
++    // 去掉低十位标志，再给物理页号补回 12 位零，得到页首。
++    (pte >> 10) << 12
++}
++
++/// 将对齐的物理地址 `pa` 编码成只置 V 的有效项。
++/// 它能直接指向下一级表，加上访问权限后也可作为叶项使用。
++pub(crate) fn pointer(pa: usize) -> usize {
++    // 非叶项用第 10 位起的位段保存物理页号，最低位 V 让这条路径有效。
++    (pa >> 12 << 10) | V
++}
++
++/// 判断 `va` 能否作为用户虚拟页首。须落在用户区内并且对齐，是否已被占用另查页表。
++fn valid_user_page(va: usize) -> bool {
++    // 范围不含 USER_END，另查余数才能排除落在页面中间的地址。
++    (USER_START..USER_END).contains(&va) && va % pages::PAGE_SIZE == 0
++}
++
++/// 页首已按 4096 字节对齐。按 usize 寻址，读写一次就能取得或替换整个表项。
++/// 返回页表 `page` 中第 `slot` 项的裸指针，只在借用这张页期间使用。
++/// 调用处始终传入对齐的页表页，超出 512 项的下标会触发断言。
++fn entry(page: &mut [u8; pages::PAGE_SIZE], slot: usize) -> *mut usize {
++    assert!(slot < 512);
++    // 每张表有 512 个 RV64 表项，转换成 usize 指针后再以表项为单位移动。
++    page.as_mut_ptr().cast::<usize>().wrapping_add(slot)
++}
++
++/// 读取物理页表 `table` 的第 `slot` 项。下标须小于 512。
++/// 成功返回整个表项，地址不合法或页的归属不对时返回 `ForeignTable`。
++fn read(table: usize, slot: usize) -> Result<usize, Error> {
++    // 页池先核对页首和归属。这里在独占借用期间用一次对齐的读取得整个表项。
++    pages::with_owned(table, Owner::PageTable, |page| unsafe {
++        entry(page, slot).read_volatile()
++    })
++    .map_err(|_| Error::ForeignTable)
++}
++
++/// 将完整的 `value` 写入物理页表 `table` 的第 `slot` 项，下标须小于 512。
++/// 成功返回 `Ok(())`，地址或归属不符返回 `ForeignTable`。调用者负责同步地址翻译。
++fn write(table: usize, slot: usize, value: usize) -> Result<(), Error> {
++    // 只在闭包借到这一页时写入。传零时也是一次整项写入。
++    pages::with_owned(table, Owner::PageTable, |page| unsafe {
++        entry(page, slot).write_volatile(value);
++    })
++    .map_err(|_| Error::ForeignTable)
++}
++
++/// 检查物理页表 `table` 的 512 项是否全部为零。
++/// 全部为零返回 `Ok(true)`，有非零项返回 `Ok(false)`，无法借到表页返回 `ForeignTable`。
++fn empty(table: usize) -> Result<bool, Error> {
++    pages::with_owned(table, Owner::PageTable, |page| {
++        // 看到首个非零项就停，防止把旁边还有映射的页表释放。
++        (0..512).all(|slot| unsafe { entry(page, slot).read_volatile() == 0 })
++    })
++    .map_err(|_| Error::ForeignTable)
++}
++
++/// 取一张归属为页表的零页。成功返回页首物理地址，无可用页返回 `NoPage`，
++/// 其余错误保留在 `Allocator` 中。初始 512 项都无效。
++fn alloc_table() -> Result<usize, Error> {
++    // 分清页池报告的错误和搜索结束后没有空闲页这两种情况。
++    pages::allocate(Owner::PageTable)
++        .map_err(Error::Allocator)?
++        .ok_or(Error::NoPage)
++}
++
++/// 归还已从地址翻译路径断开的物理表页 `table`。
++/// 成功返回 `Ok(())`，地址或归属不合法返回包含页池错误的 `Allocator`。
++fn free_table(table: usize) -> Result<(), Error> {
++    // 传入页表专用的所有者，防止清理路径误收一张普通用户页。
++    pages::release(table, Owner::PageTable).map_err(Error::Allocator)
++}
++
++/// 换根时刷新本 hart 的地址翻译。根不变时，修改映射的函数负责同步。
++/// `next` 是完整的 satp 寄存器值，包含分页模式和根页号。返回时已使用这个根。
++///
++/// # Safety
++/// 切换以后，当前代码、栈和即将使用的内核数据仍然可达。
++pub(crate) unsafe fn activate_satp(next: usize) {
++    let current: usize;
++    // 先比较再切换。写 satp 后必须显式同步，否则可能继续用到旧的翻译。
++    unsafe { asm!("csrr {}, satp", out(reg) current, options(nostack)) };
++    if current != next {
++        unsafe { asm!("csrw satp, {}", "sfence.vma zero, zero", in(reg) next, options(nostack)) };
++    }
++}
++
++/// 回到启动页表。链接符号是高地址，先减去内核直映偏移再取物理页号。
++///
++/// # Safety
++/// 调用者的代码、栈和数据都必须在启动页表中可达。
++pub(crate) unsafe fn activate_boot() {
++    // 启动根是链接符号，指针指向高半区。satp 接收物理页号，模式字段 8 表示 Sv39。
++    let root = (&raw const __boot_page_tables_start as usize).wrapping_sub(0xffff_ffbf_8000_0000);
++    unsafe { activate_satp((8usize << 60) | (root >> 12)) };
++}
++
++impl Space {
++    /// 根页最后一个归还。两个仍在使用的空间不会有相同的根页号。
++    /// 用 `self` 的根页号构造用户页的归属标识，供分配、检查、移交和回收时比对。
++    pub(crate) fn owner(&self) -> Owner {
++        // 同一虚拟地址可存在于不同空间。根页号区分这些空间各自持有的数据页。
++        Owner::User((self.root / pages::PAGE_SIZE) as u32)
++    }
++
++    /// 先建私有根，接好 S 态所需的映射，全部成功以后才把空间交给调用者。
++    /// 成功返回拥有空间的 `Box`，尚未切换根。建表中途失败会先回收已接好的私有页。
++    pub(crate) fn new() -> Result<Box<Self>, Error> {
++        let mut space = Box::new(Self {
++            root: alloc_table()?,
++        });
++        // 闭包内的问号会把错误交给 result，外面仍持有完整的 space，可以统一善后。
++        let result = (|| {
++            // 低地址只给时钟和串口留页，不置 U。启动时 RAM 的低地址映射不带过来。
++            for pa in DEVICE_PAGES {
++                space.map_leaf(pa, pa, R | W)?;
++            }
++            // 高半区与启动根共用下级表。换根以后仍能取指、用栈、访问页池。
++            let boot = &raw const __boot_page_tables_start as *const usize;
++            // 启动根由链接脚本保证整页对齐且长期有效，只读取它的第 256 到 259 项。
++            for slot in 256..260 {
++                write(space.root, slot, unsafe { boot.add(slot).read_volatile() })?;
++            }
++            Ok(())
++        })();
++        if let Err(error) = result {
++            // 构造期间没有切换到新根，失败时可以立刻按私有页表回收。
++            space.release_pages()?;
++            return Err(error);
++        }
++        Ok(space)
++    }
++
++    /// 比较当前 hart 的 satp 页号与 `self` 的根页号，相同表示硬件还在用这棵树。
++    fn active(&self) -> bool {
++        let satp: usize;
++        unsafe { asm!("csrr {}, satp", out(reg) satp, options(nostack)) };
++        // 屏蔽分页模式和地址空间标识，单独比较低 44 位的物理页号。
++        satp & PPN == self.root >> 12
++    }
++
++    /// 非叶项也可能发生变化。当前根立即同步，其他根等切换时同步。
++    /// 修改过的叶项或上级指针都可能留在硬件的地址翻译缓存中，因此这里同步整个根。
++    fn sync_if_active(&self) {
++        if self.active() {
++            // 两个零寄存器表示本 hart 上所有地址和地址空间都要同步。
++            unsafe { asm!("sfence.vma zero, zero", options(nostack)) };
++        }
++    }
++
++    /// 找到映射时交回经过的三项。无效项返回 None，结构不对则返回错误。
++    /// `va` 可以带页内偏移，越界返回 `InvalidAddress`。成功时 `path[2]` 存根表项，
++    /// `path[1]` 存下级指针，`path[0]` 存叶项。表页或表项不合约定返回 `ForeignTable`。
++    fn walk(&self, va: usize) -> Result<Option<[PathEntry; 3]>, Error> {
++        if !(USER_START..USER_END).contains(&va) {
++            return Err(Error::InvalidAddress);
++        }
++        let mut table = self.root;
++        let mut path = [PathEntry::default(); 3];
++        // 从根到叶依次使用三个 9 位下标。先查 V，缺项可以立即返回而不读下级。
++        for level in (0..=2).rev() {
++            let slot = vpn(va, level);
++            let pte = read(table, slot)?;
++            if pte & V == 0 {
++                return Ok(None);
++            }
++            // 这里只建 4 KiB 映射。经过 L2、L1 时，表项必须指向下一级。
++            let invalid = if level == 0 {
++                pte & LEAF == 0 || pte & W != 0 && pte & R == 0
++            } else {
++                pte & !((PPN << 10) | V) != 0
++            };
++            if invalid {
++                return Err(Error::ForeignTable);
++            }
++            // 先保留原表和槽位，再把表项中的页号还原为下一张表的物理地址。
++            path[level] = PathEntry { table, slot, pte };
++            table = table_physical(pte);
++        }
++        Ok(Some(path))
++    }
++
++    /// 保留页内偏移。落在同一页的两个相邻字节，物理地址也相邻。
++    /// 用 `self` 的根翻译用户地址范围内的 `va`。缺页返回 `Ok(None)`，越界或页表异常返回错误。
++    /// 查到的 `Translation` 也可能对应设备页，使用前还要核对 `user` 和读写权限。
++    pub fn lookup_user(&self, va: usize) -> Result<Option<Translation>, Error> {
++        // Option::map 只在有叶项时组装结果，低 12 位偏移原样拼回物理地址。
++        Ok(self.walk(va)?.map(|path| Translation {
++            physical: table_physical(path[0].pte) | (va & 4095),
++            permissions: Permissions((path[0].pte & LEAF) as u8),
++            user: path[0].pte & U != 0,
++        }))
++    }
++
++    /// 把当前空间已持有的物理页首 `pa` 映射到用户虚拟页首 `va`。
++    /// `permissions` 指定读写执行位，这里补 U。成功返回 `Ok(())`，地址未对齐、归属不符、
++    /// 已有映射或补表失败时返回对应错误。无论成功与否，这一层都不移交数据页。
++    pub fn map_user_page(
++        &mut self,
++        va: usize,
++        pa: usize,
++        permissions: Permissions,
++    ) -> Result<(), Error> {
++        if !valid_user_page(va) {
++            return Err(Error::InvalidAddress);
++        }
++        // 即使物理地址在页池内，也须防止误用别的空间的数据页或一张页表页。
++        pages::check_owner(pa, self.owner()).map_err(|_| Error::WrongOwner)?;
++        self.map_leaf(va, pa, permissions.bits() as usize | U)
++    }
++
++    /// 已有映射返回 AlreadyMapped。补中间表时只记下这次新建的分支。
++    /// 在页对齐的虚拟地址 `va` 处安装指向物理页首 `pa` 的叶项。`bits` 是硬件权限，
++    /// 调用方决定是否加 U，以便设备页沿用同一套建表过程。成功返回 `Ok(())`。
++    /// 失败时撤销新接上的下级表，数据页仍由调用方处理。
++    fn map_leaf(&mut self, va: usize, pa: usize, bits: usize) -> Result<(), Error> {
++        if self.lookup_user(va)?.is_some() {
++            return Err(Error::AlreadyMapped);
++        }
++
++        // 根已经有了，至多再建两张表。每次记下父表、下标和新表的物理地址。
++        let mut made = [(0, 0, 0); 2];
++        let mut count = 0;
++        let mut table = self.root;
++        // 把建表包在闭包里，让任何一步的问号都能回到下方的撤销分支。
++        let result = (|| {
++            for level in (1..=2).rev() {
++                let slot = vpn(va, level);
++                let old = read(table, slot)?;
++                if old & V != 0 {
++                    // 有效的中间项只能指向表。复用旧分支，回滚时不能释放它。
++                    if old & LEAF != 0 {
++                        return Err(Error::ForeignTable);
++                    }
++                    table = table_physical(old);
++                } else {
++                    let child = alloc_table()?;
++                    if let Err(e) = write(table, slot, pointer(child)) {
++                        // 父项尚未写成，child 还没有记录到 made 中，只能在这里单独归还。
++                        free_table(child)?;
++                        return Err(e);
++                    }
++                    made[count] = (table, slot, child);
++                    count += 1;
++                    table = child;
++                }
++            }
++            write(
++                table,
++                vpn(va, 0),
++                // 预置访问位。可写页再置脏位。
++                pointer(pa) | bits | A | if bits & W != 0 { D } else { 0 },
++            )
++        })();
++        if result.is_err() {
++            // 这里能收到上面闭包里 `?` 返回的错误。按创建的相反次序退回去。
++            for &(parent, slot, child) in made[..count].iter().rev() {
++                // 父指针清零并同步后才能释放子表，避免旧翻译访问已重新分配的物理页。
++                write(parent, slot, 0)?;
++                self.sync_if_active();
++                free_table(child)?;
++            }
++        } else {
++            self.sync_if_active();
++        }
++        result
++    }
++
++    /// 撤下用户映射并交回数据页的物理地址。还可以拿这张页映到别处。
++    /// `va` 是用户虚拟页首，返回的是仍归本空间的物理页首，外层负责移交或归还。
++    /// 未对齐或越界返回 `InvalidAddress`，无对应用户页返回 `NotMapped`，内部错误继续上报。
++    pub fn unmap_user_page(&mut self, va: usize) -> Result<usize, Error> {
++        if !valid_user_page(va) {
++            return Err(Error::InvalidAddress);
++        }
++        let path = self.walk(va)?.ok_or(Error::NotMapped)?;
++        // 同一地址范围内还有两张 S 态设备页，不允许用户接口把它们撤下。
++        if path[0].pte & U == 0 {
++            return Err(Error::NotMapped);
++        }
++        write(path[0].table, path[0].slot, 0)?;
++        self.sync_if_active();
++
++        // 从最下层往上找。还有别人在用同一张表就停。
++        for level in 0..2 {
++            if !empty(path[level].table)? {
++                break;
++            }
++            // 先清父项再释放子页。循环只处理第 0 和 1 级，根留到销毁空间时回收。
++            write(path[level + 1].table, path[level + 1].slot, 0)?;
++            self.sync_if_active();
++            free_table(path[level].table)?;
++        }
++        Ok(table_physical(path[0].pte))
++    }
++
++    /// 先处理下级表，再清掉指向它的表项，最后归还下级表本身。
++    /// 清空已停用空间的私有子树。传入表的物理地址 `table` 和级数 `level`（根为 2）。
++    /// 成功时仅保留 `table` 本身，交给上层释放。结构或归属异常时返回错误，不恢复已经释放的页。
++    fn reclaim(&self, table: usize, level: usize) -> Result<(), Error> {
++        for slot in 0..512 {
++            let pte = read(table, slot)?;
++            if pte & V == 0 {
++                continue;
++            }
++            let pa = table_physical(pte);
++            if pte & LEAF == 0 {
++                // 第 0 级已是最末级，再出现下级指针说明表的结构有误。
++                if level == 0 {
++                    return Err(Error::ForeignTable);
++                }
++                self.reclaim(pa, level - 1)?;
++                write(table, slot, 0)?;
++                free_table(pa)?;
++            } else {
++                if level != 0 {
++                    return Err(Error::ForeignTable);
++                }
++                // 设备页不曾从页池分配，只撤销映射。
++                if !DEVICE_PAGES.contains(&pa) {
++                    pages::release(pa, self.owner()).map_err(Error::Allocator)?;
++                }
++                write(table, slot, 0)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// 销毁期间不能再通过这个根访存。成功后只剩保存 Space 的对象还要回收。
++    /// 活动根直接返回 `ActiveRoot`。其余情况从 `self` 中断开共享分支，再递归回收私有部分。
++    /// 成功返回 `Ok(())`，调用者随后应释放描述对象，不再查表。回收中发现的内部错误向上传递。
++    pub(crate) fn release_pages(&mut self) -> Result<(), Error> {
++        if self.active() {
++            return Err(Error::ActiveRoot);
++        }
++        // 高半区的子树还要给别的根用。这里只去掉自己根表里的指针。
++        for slot in 256..260 {
++            write(self.root, slot, 0)?;
++        }
++        // 归还数据页时还要按根页号比对归属，因此根页自身最后释放。
++        self.reclaim(self.root, 2)?;
++        free_table(self.root)
++    }
++
++    /// 取一张清零的页，先通过高半区填入内容，最后才按指定权限映给用户。
++    /// `va` 是用户虚拟页首，`flags` 给出最终权限。`source` 最多一页，剩余位置保留为零。
++    /// 成功返回 `Ok(())`。初值过长、地址不合法、缺页或遇到冲突时返回错误，未装好的新页会归还。
++    pub(crate) fn map_new_page(
++        &mut self,
++        va: usize,
++        flags: Permissions,
++        source: &[u8],
++    ) -> Result<(), Error> {
++        if source.len() > pages::PAGE_SIZE {
++            return Err(Error::InvalidAddress);
++        }
++        let owner = self.owner();
++        let pa = pages::allocate(owner)
++            .map_err(Error::Allocator)?
++            .ok_or(Error::NoPage)?;
++        // 初始化时用内核的可写映射，之后才安装用户叶项，代码页不需要暂时开放用户写权限。
++        let result = pages::with_owned(pa, owner, |page| {
++            page[..source.len()].copy_from_slice(source);
++        })
++        .map_err(Error::Allocator)
++        .and_then(|_| self.map_user_page(va, pa, flags));
++        if result.is_err() {
++            // 本层申请了数据页，借页失败或建表失败时都由本层归还。
++            pages::release(pa, owner).map_err(Error::Allocator)?;
++        }
++        result
++    }
++
++    /// 整段要么都建立，要么保持原样。撤销新叶时也要归还新建的空表。
++    /// 从用户虚拟页首 `va` 起建立 `count` 个连续零页，所有页使用 `flags`，物理页不必连续。
++    /// 零页数直接成功。非空区间越界或未对齐返回地址错误，冲突或分配失败时保留原映射并返回错误。
++    /// 这里保证一次调用结束时结果完整，依赖调用期间独占该空间。
++    pub(crate) fn map_user_range_atomic(
++        &mut self,
++        va: usize,
++        count: usize,
++        flags: Permissions,
++    ) -> Result<(), Error> {
++        // 页数先乘页大小，再加起始地址。两步都须检查溢出，防止末端回绕。
++        let end = count
++            .checked_mul(4096)
++            .and_then(|n| va.checked_add(n))
++            .ok_or(Error::InvalidAddress)?;
++        if count == 0 {
++            return Ok(());
++        }
++        if !valid_user_page(va) || end > USER_END {
++            return Err(Error::InvalidAddress);
++        }
++
++        // 先查冲突。即使最后一页已占用，也不必先分配前面的页。
++        for address in (va..end).step_by(4096) {
++            if self.lookup_user(address)?.is_some() {
++                return Err(Error::AlreadyMapped);
++            }
++        }
++        for address in (va..end).step_by(4096) {
++            if let Err(error) = self.map_new_page(address, flags, &[]) {
++                // 当前这一页交给 map_new_page 善后。我们只退还已经映射的页。
++                for committed in (va..address).step_by(4096).rev() {
++                    let pa = self.unmap_user_page(committed)?;
++                    pages::release(pa, self.owner()).map_err(Error::Allocator)?;
++                }
++                return Err(error);
++            }
++        }
++        Ok(())
++    }
++
++    /// 在本 hart 上使用当前空间的根。
++    /// 返回时 satp 选中的就是 `self` 持有的物理根表，CPU 仍在 S 态运行。
++    ///
++    /// # Safety
++    /// 在切走之前保留这个空间，确保内核代码和栈仍可访问。
++    pub unsafe fn activate(&self) {
++        // MODE 字段写 8，地址空间标识为 0，物理页首去掉低 12 位后才是页号。
++        unsafe { activate_satp((8usize << 60) | (self.root >> 12)) };
++    }
++}
+--- /dev/null
++++ lab4-map/src/user_copy.rs
+@@ -0,0 +1,123 @@
++//! 先检查整个用户缓冲区，再分段复制。内核始终用高半区映射读写物理页。
++
++use crate::{physical_pages as pages, sv39::{self, Space}};
++
++/// 把无效的用户输入和检查通过后出现的内部异常分开，便于上层选择错误码。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Error {
++    /// 用户起点加字节数超出地址能表示的范围。
++    Overflow,
++    /// 越出用户区、缺页、权限不足，或物理页不属于这个空间。
++    Fault,
++    /// 检查通过后再次翻译或借页失败，违反复制期间映射稳定的约定。
++    Internal,
++}
++
++/// 数值直接对应 PTE 的 R 和 W 位。读写方向从用户页一侧看。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Direction {
++    /// 内核把用户字节读到内核缓冲区。用户叶项须置 U、R。
++    ReadFromUser = 2,
++    /// 内核把缓冲区写入用户页。用户叶项须置 U、W。
++    WriteToUser = 4,
++}
++
++/// 不接触数据。确认范围不回绕，每一页都属于这个空间，而且都允许这次访问。
++/// 在 `space` 内从用户虚拟地址 `ptr` 起检查 `length` 字节，`direction` 指定读或写。
++/// 空区间直接成功，否则所有覆盖页都合格才返回 `Ok(())`。末端回绕返回 `Overflow`，
++/// 范围、翻译、权限或归属不符返回 `Fault`，此时目的区仍保持原样。
++pub fn validate(
++    space: &Space,
++    ptr: usize,
++    length: usize,
++    direction: Direction,
++) -> Result<(), Error> {
++    if length == 0 {
++        return Ok(());
++    }
++    // end 指向区间之后的第一个字节。先检查加法，不能让回绕后的地址通过上界检查。
++    let end = ptr.checked_add(length).ok_or(Error::Overflow)?;
++    if ptr < sv39::USER_START || end > sv39::USER_END {
++        return Err(Error::Fault);
++    }
++
++    // U 只说明用户能访问这张页。要往里写，还得看 W 位。
++    let required = direction as u8;
++    // 起点向下取整到页首。end 恰好对齐时，最后一次只查它前面的那页。
++    for va in ((ptr & !4095)..end).step_by(pages::PAGE_SIZE) {
++        let t = space
++            .lookup_user(va)
++            .map_err(|_| Error::Fault)?
++            .ok_or(Error::Fault)?;
++        if !t.user || t.permissions.bits() & required == 0 {
++            return Err(Error::Fault);
++        }
++        // 查询的是页首，结果也对齐，可直接与物理页池的归属记录核对。
++        pages::check_owner(t.physical, space.owner()).map_err(|_| Error::Fault)?;
++    }
++    Ok(())
++}
++
++/// 在 `space` 中按 `direction` 检查从 `ptr` 起的 `length` 字节，随后逐页调用 `action`。
++/// 闭包收到当前用户页的一段以及已处理的字节数，按约定方向复制，不可重入页池。
++/// 完成或长度为零返回 `Ok(())`。验证失败不调用闭包，验证后映射意外失效返回 `Internal`。
++fn copy(
++    space: &Space,
++    ptr: usize,
++    length: usize,
++    direction: Direction,
++    mut action: impl FnMut(&mut [u8], usize),
++) -> Result<(), Error> {
++    // 单核上一直留在这次内核调用里。时钟处理函数不会修改当前空间的映射。
++    validate(space, ptr, length, direction)?;
++    let mut done = 0;
++    while done < length {
++        let t = space
++            .lookup_user(ptr + done)
++            .map_err(|_| Error::Internal)?
++            .ok_or(Error::Internal)?;
++
++        // 从 0x20ffe 复制四个字节，第一轮只能复制两个，余下的要重新查表。
++        let offset = t.physical % pages::PAGE_SIZE;
++        let n = (length - done).min(pages::PAGE_SIZE - offset);
++        // 先减去页内偏移借到整页，只让闭包看到本轮涉及的那一段。
++        pages::with_owned(t.physical - offset, space.owner(), |page| {
++            action(&mut page[offset..offset + n], done)
++        })
++        .map_err(|_| Error::Internal)?;
++        done += n;
++    }
++    Ok(())
++}
++
++/// 读用户页，写入内核的 out。
++/// 从 `space` 的用户地址 `ptr` 读取 `out.len()` 个字节。全部复制完返回 `Ok(())`。
++/// 长度为零不查地址。范围或权限验证失败时返回错误，保留整个 `out`。
++pub fn copy_in(space: &Space, ptr: usize, out: &mut [u8]) -> Result<(), Error> {
++    copy(
++        space,
++        ptr,
++        out.len(),
++        Direction::ReadFromUser,
++        |page, offset| {
++            // offset 是内核缓冲区的累计偏移。page 已经切到了用户页内正确的位置。
++            out[offset..offset + page.len()].copy_from_slice(page);
++        },
++    )
++}
++
++/// 读内核的 input，写进用户页。
++/// 从 `space` 的用户地址 `ptr` 开始写入 `input` 的全部字节，完成返回 `Ok(())`。
++/// 空切片不查地址。范围或权限验证失败时返回错误，保留整个用户目的区。
++pub fn copy_out(space: &Space, ptr: usize, input: &[u8]) -> Result<(), Error> {
++    copy(
++        space,
++        ptr,
++        input.len(),
++        Direction::WriteToUser,
++        |page, offset| {
++            // 用户页和内核切片的起点可以不同，本轮两边只复制同样长的一段。
++            page.copy_from_slice(&input[offset..offset + page.len()]);
++        },
++    )
++}

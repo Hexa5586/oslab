@@ -1,0 +1,97 @@
+# 保留 0 到 10 号槽的布局。11 到 21 号装命令，22 到 26 号供新文件使用。
+schema_version = 1
+format = "oslab.minifs.mkfs-input.v2"
+entry_count = 27
+slot_size = 102400
+slot_sizes = [
+  102400, 102400, 102400, 102400, 102400, 102400, 102400, 102400,
+  1048576, 33554432, 131072,
+  102400, 102400, 102400, 102400, 102400, 102400, 102400, 102400,
+  102400, 102400, 102400, 102400, 102400, 102400, 102400, 102400,
+]
+
+[[files]]
+name = "shell"
+source = "shell/shell.elf"
+
+[[files]]
+name = "editor"
+source = "editor/editor.elf"
+
+[[files]]
+name = "cat"
+source = "cat/cat.elf"
+
+[[files]]
+name = "rm"
+source = "rm/rm.elf"
+
+[[files]]
+name = "mgba"
+source = "mgba/mgba.elf"
+slot = 8
+
+[[files]]
+name = "pokemon.gba"
+source = "pokemon.gba"
+slot = 9
+
+[[files]]
+name = "pokemon.sav"
+source = "pokemon.sav"
+slot = 10
+
+[[files]]
+name = "echo"
+source = "echo/echo.elf"
+slot = 11
+
+[[files]]
+name = "touch"
+source = "touch/touch.elf"
+slot = 12
+
+[[files]]
+name = "cp"
+source = "cp/cp.elf"
+slot = 13
+
+[[files]]
+name = "wc"
+source = "wc/wc.elf"
+slot = 14
+
+[[files]]
+name = "hexdump"
+source = "hexdump/hexdump.elf"
+slot = 15
+
+[[files]]
+name = "grep"
+source = "grep/grep.elf"
+slot = 16
+
+[[files]]
+name = "head"
+source = "head/head.elf"
+slot = 17
+
+[[files]]
+name = "calc"
+source = "calc/calc.elf"
+slot = 18
+
+[[files]]
+name = "ls"
+source = "ls/ls.elf"
+slot = 19
+
+[[files]]
+name = "stat"
+source = "stat/stat.elf"
+slot = 20
+
+[[files]]
+name = "mv"
+source = "mv/mv.elf"
+slot = 21

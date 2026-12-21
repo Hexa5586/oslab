@@ -1,0 +1,23 @@
+[package]
+name = "lifecycle-soak-workloads"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "soak-r"
+path = "src/owner.rs"
+
+[[bin]]
+name = "soak-r-child"
+path = "src/child.rs"
+
+[dependencies]
+oslab-app = { path = "../../../../user/rust/lib/app" }
+
+[workspace]
+
+[profile.release]
+panic = "abort"

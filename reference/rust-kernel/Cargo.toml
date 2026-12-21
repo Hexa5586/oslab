@@ -1,0 +1,26 @@
+[package]
+name = "oslab-reference-kernel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+[lib]
+path = "src/main.rs"
+crate-type = ["staticlib"]
+test = false
+doctest = false
+[dependencies]
+oslab_abi = { path = "lib/abi" }
+oslab-sbi = { path = "lib/sbi" }
+oslab-runtime = { path = "lib/runtime" }
+oslab-kernel-heap = { path = "lib/heap", features = ["install-global", "install-oom-handler"] }
+oslab-console = { path = "lib/console" }
+oslab-virtio-gpu = { path = "lib/virtio/gpu" }
+oslab-virtio-input = { path = "lib/virtio/input" }
+virtio-drivers = { path = "lib/virtio/vendor/virtio-drivers", default-features = false, features = ["alloc"] }
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = false
+opt-level = 2
+debug = 1

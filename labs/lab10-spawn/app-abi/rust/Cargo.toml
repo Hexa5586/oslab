@@ -1,0 +1,35 @@
+[package]
+name = "oslab-app-abi-probes"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+oslab-app = { path = "../../../../user/rust/lib/app" }
+
+[features]
+rv64 = []
+
+[[bin]]
+name = "app-abi-rust-parent"
+path = "src/bin/parent.rs"
+test = false
+required-features = ["rv64"]
+
+[[bin]]
+name = "app-abi-rust-child"
+path = "src/bin/child.rs"
+test = false
+required-features = ["rv64"]
+
+[[bin]]
+name = "app-abi-rust-stdio"
+path = "src/bin/stdio.rs"
+test = false
+required-features = ["rv64"]
+
+[workspace]
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,46 @@
+# 课程固定 QEMU 平台。每个字符串是一个独立命令行参数，不经过 shell 展开。
+# qemu.py 填入固件与 ELF 路径。run、debug 和 judge 默认只使用终端。
+# 单核 RV64 IMAC、Sv39、256 MiB RAM，与平台声明及链接保留区相配合。
+argv = [
+  # virt 设备布局固定；禁用 AIA/ACPI/USB，使用 ACLINT。
+  "-machine",
+  "virt,aclint=on,aia=none,acpi=off,usb=off",
+  "-cpu",
+  "rv64i,m=true,a=true,c=true,s=true,u=true,mmu=true,zicsr=true,zifencei=true,sv39=true,priv_spec=v1.13.0",
+  "-smp",
+  "1,sockets=1,cores=1,threads=1",
+  "-m",
+  "256M",
+  # 单线程软件模拟；不依赖宿主机能硬件虚拟化 RISC-V。
+  "-accel",
+  "tcg,thread=single",
+  # make run display=1 或脚本参数 --display=1 只把 none 改成 gtk。
+  # UART 始终接当前终端。两种显示方式都保留下方的图形与输入设备。
+  "-nodefaults",
+  "-display",
+  "none",
+  "-monitor",
+  "none",
+  "-serial",
+  "stdio",
+  # 固定 RTC 起点，clock=vm 表示随虚拟机时间推进。
+  "-rtc",
+  "base=2000-01-01T00:00:00,clock=vm,driftfix=none",
+  "-nic",
+  "none",
+  # OpenSBI 在 M 态引导，内核 ELF 在 S 态运行；路径由启动器显式提供。
+  "-bios",
+  "@OPENSBI_FW_DYNAMIC@",
+  "-kernel",
+  "@KERNEL_ELF@",
+  "-no-reboot",
+  # 固定课程硬件始终包含图形与输入设备；评判范围不改变平台。
+  "-global",
+  "virtio-mmio.force-legacy=false",
+  "-device",
+  "virtio-gpu-device,id=virtio-gpu0",
+  "-device",
+  "virtio-keyboard-device,id=virtio-keyboard0",
+  "-device",
+  "virtio-tablet-device,id=virtio-tablet0"
+]

@@ -1,0 +1,27 @@
+RT-Thread Virtio-GPU 2D driver
+Copyright (c) 2006-2023, RT-Thread Development Team
+SPDX-License-Identifier: Apache-2.0
+
+Upstream: https://github.com/RT-Thread/rt-thread
+Revision: 338eb83718e2202d151d6fd0488ad0593beddb2a
+Sources:
+  components/drivers/virtio/virtio-gpu.c
+  components/drivers/virtio/virtio_config/virtio-gpu.h
+
+Upstream change log:
+  2021-11-11  GuEe-GUI  the first version
+  2023-02-25  GuEe-GUI  using virtio dm
+
+OSLab adaptation, 2026:
+  The 2D command definitions and persistent primary-resource update flow are
+  adapted for the OSLab Virtio-MMIO driver. The course DMA lease HAL, split-ring
+  transport, synchronous completion checks, and public oslab_vgpu_* API remain
+  local to OSLab. RT-Thread device, workqueue, completion and framebuffer APIs
+  are replaced by the course interfaces. The course supports full-frame BGRA
+  updates and prepares a replacement resource before changing frame dimensions.
+
+This file records attribution and local modifications; the license terms are
+in the accompanying LICENSE file. It is an OSLab notice, not an upstream NOTICE.
+  Small logical frames repeat edge pixels to reach QEMU's minimum scanout
+  size. Before returning DMA memory, the driver checks both queue states
+  as well as the device status after reset.

@@ -1,0 +1,35 @@
+[package]
+name = "oslab-spawn-public"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+oslab-app = { path = "../../../../user/rust/lib/app" }
+
+[features]
+rv64 = []
+
+[[bin]]
+name = "spawn-rust-cycle"
+path = "src/bin/cycle.rs"
+test = false
+required-features = ["rv64"]
+
+[[bin]]
+name = "spawn-rust-child"
+path = "src/bin/child.rs"
+test = false
+required-features = ["rv64"]
+
+[[bin]]
+name = "spawn-rust-owner"
+path = "src/bin/owner.rs"
+test = false
+required-features = ["rv64"]
+
+[workspace]
+
+[profile.release]
+panic = "abort"

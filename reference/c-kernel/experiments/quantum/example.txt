@@ -1,0 +1,513 @@
+[begin] 1 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 1 1867771 1867939 1878846 2610248 2615274 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB
+[begin] 1 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 2638567 2638604 2660315 3388157 3389087 ABABABABABABABABABABABABABABABABABABAB
+[begin] 1 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 3410547 3410600 3461639 4130255 4138786 ABABABABABABABAB
+[begin] 1 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=3 counter=16000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 4159848 4159881 4261637 4822826 4882604 ABABABAB
+[begin] 2 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 4904067 4904101 4924584 5623466 5642460 ABABABABABABABABABABABABABABABABABAB
+[begin] 2 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 5663631 5663667 5714216 6386287 6394120 ABABABABABABABAB
+[begin] 2 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=3 counter=16000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 6415541 6415579 6516573 7079416 7137152 ABABABAB
+[begin] 2 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 1 7158400 7158439 7169314 7902055 7913481 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABB
+[begin] 3 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 7935402 7935434 7986436 8657689 8667977 ABABABABABABABAB
+[begin] 3 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=4 counter=20000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 8689361 8689399 8790101 9355204 9416557 ABABABAB
+[begin] 3 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 1 9437862 9437895 9450040 10184660 10198251 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABB
+[begin] 3 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 10220850 10220891 10241525 10942283 10963324 ABABABABABABABABABABABABABABABABABAB
+[begin] 4 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=3 counter=16000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 10985191 10985229 11086853 11650935 11708918 ABABABAB
+[begin] 4 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 1 11730407 11730448 11741906 12475040 12483974 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB
+[begin] 4 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 12505354 12505387 12526002 13219442 13239050 ABABABABABABABABABABABABABABABABABAB
+[begin] 4 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 13260116 13260149 13310695 13980901 13988106 ABABABABABABABAB
+[begin] 5 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=3 counter=16000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 14011900 14011957 14112576 14676754 14732335 ABABABAB
+[begin] 5 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 14753349 14753385 14803909 15473056 15477603 ABABABABABABABAB
+[begin] 5 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 15498441 15498473 15519809 16215193 16231978 ABABABABABABABABABABABABABABABABABAB
+[begin] 5 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 1 16253247 16253284 16263676 17000535 17008302 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB
+[begin] 6 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 1 17030387 17030423 17042199 17774143 17781141 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB
+[begin] 6 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=4 counter=20000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 17802528 17802561 17903285 18468563 18528610 ABABABAB
+[begin] 6 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 18549973 18550010 18601550 19273071 19276460 ABABABABABABABAB
+[begin] 6 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 19297127 19297169 19319067 20014312 20027559 ABABABABABABABABABABABABABABABABABAB
+[begin] 7 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 20048438 20048477 20069906 20766706 20785034 ABABABABABABABABABABABABABABABABABAB
+[begin] 7 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 B] timer step=5 counter=24000000
+[任务 A] timer step=5 counter=24000000
+[slice] 1 20806430 20806462 20817028 21562513 21561847 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABA
+[begin] 7 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=4 counter=20000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 21585184 21585225 21686927 22257646 22321496 ABABABAB
+[begin] 7 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 22342989 22343027 22393632 23072054 23082755 ABABABABABABABAB
+[begin] 8 5
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 5 23103873 23103908 23154557 23834974 23842492 ABABABABABABABAB
+[begin] 8 2
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 2 23863337 23863368 23883817 24582237 24599102 ABABABABABABABABABABABABABABABABABAB
+[begin] 8 1
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 B] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 B] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 1 24620572 24620605 24632496 25369675 25379471 ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB
+[begin] 8 10
+[timer] join=0 reason=1 status=0
+[timer] join=0 reason=1 status=0
+[任务 A] timer step=0 counter=4000000
+[任务 B] timer step=0 counter=4000000
+[任务 A] timer step=1 counter=8000000
+[任务 A] timer step=2 counter=12000000
+[任务 B] timer step=1 counter=8000000
+[任务 B] timer step=2 counter=12000000
+[任务 A] timer step=3 counter=16000000
+[任务 A] timer step=4 counter=20000000
+[任务 B] timer step=3 counter=16000000
+[任务 B] timer step=4 counter=20000000
+[任务 A] timer step=5 counter=24000000
+[任务 B] timer step=5 counter=24000000
+[slice] 10 25401156 25401191 25502516 26067223 26119868 ABABABAB
+[study done]

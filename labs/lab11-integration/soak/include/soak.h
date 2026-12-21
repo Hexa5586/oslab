@@ -1,0 +1,10 @@
+/* 普通返回的长时课程入口，完整group保留8×256真实子任务。 */
+#ifndef OSLAB_SOAK_H
+#define OSLAB_SOAK_H
+void oslab_judge_lab_11_group_soak_testcase(void);
+void oslab_judge_lab_11_case_soak_exhaustion_rollback_and_recovery_testcase(void);
+void oslab_judge_lab_11_case_soak_repeated_c_testcase(void);
+void oslab_judge_lab_11_case_soak_repeated_rust_testcase(void);
+void oslab_judge_lab_11_case_soak_missing_entry_recovery_testcase(void);
+void oslab_judge_lab_11_case_soak_same_run_resource_baseline_testcase(void);
+#endif

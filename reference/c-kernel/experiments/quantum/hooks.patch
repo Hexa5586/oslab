@@ -1,0 +1,63 @@
+--- a/main.c
++++ b/main.c
+@@ -4,4 +4,5 @@
+
+ #include "kernel.h"
++#include "study.h"
+ #include <pages-c.h>
+ #include <kernel-c.h>
+@@ -77,4 +78,6 @@
+     if (teaching_run("timer"))
+         kernel_fail("时钟打断计算失败");
++    /* 原来的 timer 用于预热。测完后保留后续练习和公开测试。 */
++    study_run();
+     if (teaching_run("sleep"))
+         kernel_fail("等候 200 毫秒失败");
+--- a/services.c
++++ b/services.c
+@@ -3,4 +3,5 @@
+  */
+ #include "services.h"
++#include "study.h"
+
+ /** @brief 当前获准读取串口的任务号。开机时为 0，表示暂时没有前台读者。 */
+@@ -92,5 +93,5 @@
+         if (user_copy_in(space, bytes, address + done, n))
+             kernel_fail("刚检查过的输出地址应当可读");
+-        uart_write(bytes, n);
++        study_write(bytes, n);
+         done += n;
+     }
+--- a/task.c
++++ b/task.c
+@@ -4,4 +4,5 @@
+
+ #include "task.h"
++#include "study.h"
+
+ /** @brief 每个任务保留 32 KiB 内核栈，容纳陷阱帧以及让出处理器时尚未返回的函数调用。 */
+@@ -223,5 +224,5 @@
+ static void new_quantum(void) {
+     /* 先把一片的时长加到当前拍数上，再同其他事件的绝对期限比较。 */
+-    quantum = ticks_now() + QUANTUM;
++    quantum = ticks_now() + slice_ticks;
+     arm_event();
+ }
+@@ -307,4 +308,5 @@
+         (struct context){.ra = (uintptr_t)task_entry, .sp = (uintptr_t)t->stack + STACK_SIZE};
+     enqueue((unsigned)slot);
++    study_ready(t->id);
+     *out = t->id;
+     return 0;
+@@ -406,4 +408,5 @@
+         struct task *t = &tasks[slot];
+         t->state = RUNNING;
++        study_pick(t->id);
+         oslab_space_activate(t->program.space);
+         uint64_t sie;
+@@ -547,4 +550,5 @@
+     t->reason = reason;
+     t->state = EXITED;
++    study_exit(t->id);
+     t->wait = WAIT_NONE;
+     /* 还在原来的栈上，先处理退出对其他任务的影响。栈的回收留给调度器。 */

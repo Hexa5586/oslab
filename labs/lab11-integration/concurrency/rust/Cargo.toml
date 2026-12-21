@@ -1,0 +1,18 @@
+[package]
+name = "concurrent-actor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "concurrent-actor"
+path = "src/main.rs"
+
+[dependencies]
+oslab-app = { path = "../../../../user/rust/lib/app" }
+
+[workspace]
+
+[profile.release]
+panic = "abort"

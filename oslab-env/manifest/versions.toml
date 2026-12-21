@@ -1,0 +1,12 @@
+# 固定 Rust 上游安装输入；APT 包版本按客体架构见 lock/amd64.lock.toml 或 arm64.lock.toml。
+
+[rust]
+toolchain = "nightly-2026-09-01"
+channel_manifest_url = "https://static.rust-lang.org/dist/2026-09-01/channel-rust-nightly.toml"
+channel_manifest_sha256 = "c0108d53937d7ed5ca4cccef516df1a2521798ae59ffddd2740c4ad6c3110f14"
+rustc_version = "rustc 1.100.0-nightly (0dfb098f3 2026-08-31)"
+cargo_version = "cargo 1.100.0-nightly (e8cb624d5 2026-08-22)"
+hosts = { amd64 = "x86_64-unknown-linux-gnu", arm64 = "aarch64-unknown-linux-gnu" }
+profile = "minimal"
+targets = ["riscv64imac-unknown-none-elf"]
+components = ["rust-src", "llvm-tools-preview", "rustfmt", "clippy"]

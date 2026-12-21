@@ -1,0 +1,650 @@
+--- lab4-map/src/diagnostic.rs
++++ lab3/src/diagnostic.rs
+@@ -1,4 +1,4 @@
+-//! 报告关机失败的错误码或 panic 时的行号。
++//! 先原样记下陷阱现场，再看哪种处理办法适用于这次陷阱。
+ 
+ /// 把无符号数 `value` 以十进制追加到当前行，例如打印错误号的绝对值。
+ /// 这里不换行，调用者还可以接着写文件名或其他字段。
+@@ -6,3 +6,17 @@
+     // 错误处理路径只尝试输出，打印失败时不再触发第二次错误。
+     let _ = crate::console::oslab_print!("{}", value);
+ }
++
++/// 读取陷阱帧 `frame`，把来源、原因寄存器、出错位置和附加值按原样送到串口。
++/// 在修改返回地址前调用，诊断中才能看到引起这次陷阱的指令地址。
++pub fn report(frame: &crate::trap::TrapFrame) {
++    // sstatus 的第 8 位 SPP 保存陷入前的特权级，与现在执行打印的特权级是两回事。
++    let from = if frame.sstatus & 0x100 == 0 { "U" } else { "S" };
++    let _ = crate::console::oslab_println!(
++        "[{} 态陷阱] scause=0x{:016x} sepc=0x{:016x} stval=0x{:016x}",
++        from,
++        frame.scause,
++        frame.sepc,
++        frame.stval
++    );
++}
+--- lab4-map/src/main.rs
++++ lab3/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 仍在 S 态。换一次根表，在两个空间里读同一地址，再试一次跨页写。
++//! 用实验四的页表进入 U 态。每个短程序结束后都要回到内核调用处。
+ 
+ extern crate alloc;
+ 
+@@ -11,19 +11,21 @@
+ pub use oslab_sbi as sbi;
+ 
+ mod diagnostic;
+-#[path = "../../../lib/lab_api.rs"]
+-pub mod lab_api;
+-#[path = "../../../config/platform.rs"]
+-pub mod platform;
+-mod uart;
+-mod trap;
+ mod physical_pages;
+ pub mod pages {
+     include!(concat!(env!("OSLAB_TEACHING_DIR"), "/pages-rust.rs"));
+ }
+ mod sv39;
+ mod memory_api;
++mod time;
++mod trap;
++mod uart;
+ mod user_copy;
++mod user_entry;
++#[path = "../../../lib/lab_api.rs"]
++pub mod lab_api;
++#[path = "../../../config/platform.rs"]
++pub mod platform;
+ 
+ /// 把 `text` 的 UTF-8 字节依次送往串口。一个汉字可以占多个字节，函数不会自动换行。
+ fn uart_write(text: &str) {
+@@ -48,124 +50,16 @@
+     uart_flush();
+     runtime::oslab_kernel_panic()
+ }
+-use core::{ffi::c_void, ptr};
+-use lab_api::{oslab_space_copy_in as read_bytes, oslab_space_copy_out as write_bytes};
+ 
+-/// 在相同地址写入两个字母，检查 `a` 和 `b` 各自读到自己的内容。
+-///
+-/// # Safety
+-/// 两个句柄都必须存活，并分别在 0x20000 映射独立、可读写的用户页。
+-unsafe fn compare_spaces(a: *mut c_void, b: *mut c_void) {
+-    let mut first = lab_api::OslabMapping {
+-        physical: 0,
+-        permissions: 0,
+-        page_bytes: 0
+-    };
+-    let mut second = first;
+-    unsafe {
+-        assert_eq!(lab_api::oslab_space_lookup(a, 0x20000, &mut first), 0);
+-        assert_eq!(lab_api::oslab_space_lookup(b, 0x20000, &mut second), 0);
+-    }
+-    assert_ne!(first.physical, second.physical);
+-
+-    let (x, y) = (b'A', b'B');
+-    let (mut p, mut q) = (0u8, 0u8);
+-    // 两个空间都访问同一个虚拟地址，回读的字节取决于传入的空间句柄。
+-    let counts = unsafe {
+-        [
+-            write_bytes(a, 0x20000, (&raw const x).cast(), 1),
+-            write_bytes(b, 0x20000, (&raw const y).cast(), 1),
+-            read_bytes(a, (&raw mut p).cast(), 0x20000, 1),
+-            read_bytes(b, (&raw mut q).cast(), 0x20000, 1),
+-        ]
+-    };
+-    assert_eq!(counts, [1; 4]);
+-    let _ = console::oslab_println!("A 读到 {}，B 读到 {}", p as char, q as char);
+-    assert_eq!((p, q), (x, y));
+-}
+-
+-/// 尝试从 0x20ffe 跨页覆盖四字节，检查失败后第一页末尾仍为 AB。
+-///
+-/// # Safety
+-/// `a` 必须是有效空间，首页面尾已写入 AB，第二页缺失或只读。
+-unsafe fn try_blocked_write(a: *mut c_void) {
+-    // 前两个字节落在可写页，但后两个不可写。复制失败必须保留原来的 AB。
+-    let rc = unsafe { write_bytes(a, 0x20ffe, b"WXYZ".as_ptr().cast(), 4) };
+-    assert_eq!(rc, -14);
+-    let mut first = [0u8; 2];
+-    assert_eq!(
+-        unsafe { read_bytes(a, first.as_mut_ptr().cast(), 0x20ffe, 2) },
+-        2
+-    );
+-    assert_eq!(&first, b"AB");
+-    let _ = console::oslab_println!(
+-        "跨页失败 {}，前两个字节仍是 {}{}",
+-        rc,
+-        first[0] as char,
+-        first[1] as char
+-    );
+-}
+-
+-/// 用同一笔写入对照下一页缺失、只读、可写三种结果。
+-///
+-/// # Safety
+-/// `a` 必须仍可独占操作，0x20000 可写且 0x21000 未映射。返回时两页可写。
+-unsafe fn cross_page(a: *mut c_void) {
+-    unsafe {
+-        assert_eq!(write_bytes(a, 0x20ffe, b"AB".as_ptr().cast(), 2), 2);
+-        let _ = console::oslab_println!("第二页缺失");
+-        try_blocked_write(a);
+-
+-        assert_eq!(lab_api::oslab_space_map_zeroed_range(a, 0x21000, 1, 9), 0);
+-        let _ = console::oslab_println!("第二页只读");
+-        try_blocked_write(a);
+-
+-        // 撤销后页归调用者。现在用可写权限把原页再交给 A。
+-        let mut pa = 0;
+-        assert_eq!(lab_api::oslab_space_unmap(a, 0x21000, &mut pa), 0);
+-        assert_eq!(lab_api::oslab_space_map(a, 0x21000, pa, 11), 0);
+-        assert_eq!(write_bytes(a, 0x20ffe, b"WXYZ".as_ptr().cast(), 4), 4);
+-    }
+-    let mut bytes = [0u8; 4];
+-    assert_eq!(
+-        unsafe { read_bytes(a, bytes.as_mut_ptr().cast(), 0x20ffe, 4) },
+-        4
+-    );
+-    assert_eq!(&bytes, b"WXYZ");
+-    let _ = console::oslab_println!("补上可写页后读到 {}", core::str::from_utf8(&bytes).unwrap());
+-}
+-
+-/// 建立两份地址空间，分别检查切换、相同虚拟地址的隔离和跨页复制。
++/// 在能创建用户页表后验证第一次从用户态陷入、处理并返回内核。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 先运行物理页和坏指针的内核侧检查。后面的两个空间用于观察地址翻译与权限。
++    // 准备陷阱入口与物理页映射。用户代码发出 exit 后，内核要沿保存的调用链返回。
+     trap::install();
+     assert_eq!(unsafe { crate::pages::map_pool() }, 0);
+-    // 下面只在单核关中断时使用两个句柄，最后都在启动页表上销毁。
+-    let (mut a, mut b) = (ptr::null_mut(), ptr::null_mut());
+     unsafe {
+-        lab_api::oslab_judge_lab_4_group_physical_pages_testcase();
+-        // 只检查内核里的复制。还不需要 sret 或用户态 read。
+-        lab_api::oslab_judge_lab_4_case_vm_bad_pointer_testcase();
+-
+-        assert_eq!(lab_api::oslab_space_create(&mut a), 0);
+-        assert_eq!(lab_api::oslab_space_create(&mut b), 0);
+-
+-        // 换到 A 之后，内核栈、代码和串口仍应可用。
+-        assert_eq!(lab_api::oslab_space_activate(a), 0);
+-        uart_write("已切到 A");
+-        assert_eq!(lab_api::oslab_space_destroy(a), -16);
+-        assert_eq!(lab_api::oslab_space_activate(ptr::null_mut()), 0);
+-        uart_write("，回到内核根\n");
+-
+-        assert_eq!(lab_api::oslab_space_map_zeroed_range(a, 0x20000, 1, 11), 0);
+-        assert_eq!(lab_api::oslab_space_map_zeroed_range(b, 0x20000, 1, 11), 0);
+-        compare_spaces(a, b);
+-        cross_page(a);
+-        assert_eq!(lab_api::oslab_space_destroy(b), 0);
+-        assert_eq!(lab_api::oslab_space_destroy(a), 0);
++        lab_api::oslab_judge_lab_3_testcase();
+     }
+-    assert_eq!(trap::count(), 0);
+     shutdown()
+ }
+ 
+--- lab4-map/src/memory_api.rs
++++ lab3/src/memory_api.rs
+@@ -280,8 +280,32 @@
+     0
+ }
+ 
++/// 只传根页地址。进入 U 态以前已经结束对 Space 的借用。
++/// 借 `handle` 的根，从两字节对齐的用户地址 `entry` 执行，初始栈指针 `sp` 须按 16 字节对齐。
++/// 用户退出或故障后把状态和原因写入 `out` 并返回 0。参数错误返回 -22，嵌套执行返回 -16，
++/// 两种情况下都未进入用户态，输出保持原样。
++///
++/// # Safety
++/// 执行期间根和内核映射必须保持有效，用户程序不能访问结果缓冲区。
++/// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。非空的输出指针必须对齐、可写，且不与空间对象重叠。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_space_execute(
++    handle: *mut c_void,
++    entry: u64,
++    sp: u64,
++    out: *mut crate::user_entry::UserResult,
++) -> i32 {
++    // 复制物理地址后结束可变借用，不能把 Rust 引用带过切栈、换根和执行用户代码的过程。
++    let root = match unsafe { object(handle) } {
++        Ok(obj) => obj.root,
++        Err(e) => return e,
++    };
++    unsafe { crate::user_entry::execute_root(root, entry as usize, sp as usize, out) }
++}
++
+ /// 先检查能否销毁。仍在使用的空间要保留句柄，不能提前取回 Box。
+-/// 回收 `handle` 所指空间成功返回 0。空句柄返回 -22，根仍在使用返回 -16，失败时保留句柄。
++/// 成功销毁 `handle` 对应的私有页和描述对象后返回 0。空句柄返回 -22，
++/// 当前根仍在使用返回 -16。这些检查失败时不改变句柄。
+ ///
+ /// # Safety
+ /// 非空句柄指向仍在使用的 Space，调用期间由本函数独占。成功返回后不能再使用旧句柄。
+--- /dev/null
++++ lab3/src/raw_user.S
+@@ -0,0 +1,61 @@
++/** @file
++ * @brief 从一次内核调用进入用户态，退出或发生故障时回到调用处。
++ */
++    .section .text.oslab_raw_user_run,"ax",@progbits
++    .option push
++    .option norvc
++    .option norelax
++    .balign 4
++    .globl oslab_raw_user_run
++    .type oslab_raw_user_run,@function
++/** @brief 保存调用者并通过 sret 进入一段用户代码，退出或故障后从 resume 返回。
++ * a0 为目标 satp，a1 为用户入口，a2 为用户 sp，a3 为下次陷入使用的内核栈顶。
++ * a4 指向可写的内核现场。用户从清零的通用寄存器和指定的 sp 开始执行。
++ */
++oslab_raw_user_run:
++    /* a4 指向本次调用的保存区。下次陷入时，用户寄存器会存到另一张栈上。 */
++    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
++        sd x\n, (\n * 8)(a4)
++    .endr
++    .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++        sd x\n, (\n * 8)(a4)
++    .endr
++    /* 旧 sstatus、旧 satp 各占八字节，紧接在 32 个寄存器之后。换根前先关 S 态中断。 */
++    csrrci t0, sstatus, 2
++    sd t0, 256(a4)
++    csrr t0, satp
++    sd t0, 264(a4)
++
++    /* 仅在换根时清除旧翻译。即使沿用原根，刚写入的指令也要对取指可见。 */
++    beq t0, a0, .Lsame_root
++    csrw satp, a0
++    sfence.vma
++.Lsame_root:
++    fence.i
++    csrw sepc, a1
++    csrw sscratch, a3
++    /* 清 SPP 让 sret 进入 U 态，置 SPIE 让返回后恢复中断使能。 */
++    li t0, 0x100
++    csrc sstatus, t0
++    li t0, 0x20
++    csrs sstatus, t0
++
++    /* 这里只传用户栈顶。清掉调用参数里的页表、内核栈和保存区地址。 */
++    mv sp, a2
++    .irp n,1,3,4,5,6,7,8,9,10,11,12,13,14,15
++        mv x\n, zero
++    .endr
++    .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++        mv x\n, zero
++    .endr
++    sret
++
++    .globl oslab_raw_user_resume
++/** @brief 完成处理将 sepc 改到这里。sret 已回到 S 态，接下来用恢复的 ra 返回原调用者。
++ */
++oslab_raw_user_resume:
++    /* 陷阱出口已恢复内核栈和 ra，a0 带回这次运行的结果。 */
++    ret
++    .size oslab_raw_user_run, .-oslab_raw_user_run
++    .option pop
++    .section .note.GNU-stack,"",@progbits
+--- /dev/null
++++ lab3/src/time.rs
+@@ -0,0 +1,13 @@
++//! 固件接收的是 time 计数器的目标值。
++
++/// 请求固件在计数器到达 `absolute_ticks` 时触发中断，传最大值可撤销当前预约。
++/// 成功返回 `Ok(())`，失败返回固件的原始错误值。
++pub fn set_absolute(absolute_ticks: u64) -> Result<(), isize> {
++    // 固件接收绝对值。若直接传入相对时长，目标很可能早已过去。
++    let result = oslab_sbi::oslab_sbi_time_set_timer(absolute_ticks);
++    if result.error == oslab_sbi::SBI_SUCCESS {
++        Ok(())
++    } else {
++        Err(result.error)
++    }
++}
+--- lab4-map/src/trap.S
++++ lab3/src/trap.S
+@@ -1,4 +1,6 @@
+-/* 本阶段只打断 S 态。沿用当前内核栈，不必猜用户 sp 指向哪里。 */
++/** @file
++ * @brief 保存被打断时的现场，调用分派函数，再按帧中指定的位置返回。
++ */
+     .section .text.oslab_trap,"ax",@progbits
+     .option push
+     .option norelax
+@@ -6,22 +8,42 @@
+     .balign 4
+     .globl oslab_trap_entry
+     .type oslab_trap_entry,@function
+-    /* 32 个寄存器和 5 个双字共 296 字节，补 8 字节保持调用边界 16 字节对齐。 */
++    /* 32 个寄存器加 5 个双字，再补 8 字节让栈按 16 字节对齐。 */
+     .equ FRAME_SIZE, 304
+-/** @brief 本阶段只在 S 态处理中断，直接沿用当前内核栈。
+- * 把保存现场的首地址放入 a0 交给分派函数，恢复后从 sepc 继续执行。
++/** @brief 处理器已写入陷阱原因和返回地址，还没有替我们换栈、保存通用寄存器。
++ * sscratch 为零表示从 S 态陷入，否则是为用户程序预留的内核栈顶。
++ * 分派函数通过修改帧决定下一条指令在哪里执行，最终由 sret 恢复。
+  */
+ oslab_trap_entry:
++    csrrw sp, sscratch, sp
++    beqz sp, .Lsupervisor_origin
++
++    /* 从 U 态来。sp 已经换成内核栈顶，原来的用户 sp 暂存在 sscratch。 */
+     addi sp, sp, -FRAME_SIZE
+-    /* x5 是 t0，先保存它，才能借来算出被打断时的 x2。 */
++    sd t0, 40(sp)
++    csrr t0, sscratch
++    sd t0, 16(sp)
++    csrw sscratch, zero
++    addi t0, sp, FRAME_SIZE
++    sd t0, 288(sp)
++    j .Lsave_common
++
++.Lsupervisor_origin:
++    /* 从 S 态来。先换回被打断的内核栈，sscratch 重新变成零。 */
++    csrrw sp, sscratch, sp
++    addi sp, sp, -FRAME_SIZE
+     sd t0, 40(sp)
+     addi t0, sp, FRAME_SIZE
+     sd t0, 16(sp)
++    sd zero, 288(sp)
++
++.Lsave_common:
++    /* x2 和 x5 已经保存，其余寄存器仍按编号占用第 n 格。 */
+     sd zero, 0(sp)
+-    sd zero, 288(sp)          /* 下一阶段用这一格记内核栈顶。 */
+-
+-    /* .irp 让汇编器逐个代入编号。x2、x5 在上面单独保存过。 */
+-    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17
++        sd x\n, (\n * 8)(sp)
++    .endr
++    .irp n,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+         sd x\n, (\n * 8)(sp)
+     .endr
+     /* 按帧的字段顺序保存状态、返回地址、原因和附加信息。出错时可以用 sepc 定位指令。 */
+@@ -34,19 +56,28 @@
+     csrr t0, stval
+     sd t0, 280(sp)
+ 
++    /* 用户 gp、tp 已入帧。内核使用与 boot/start.S 相同的初值。 */
++    lla gp, __global_pointer$
++    mv tp, zero
+     mv a0, sp
+     call oslab_trap_dispatch
+ 
+-    /* scause、stval 供处理时查询，返回只需要状态和执行位置。 */
++    /* 系统调用可能改过 a0、sepc，结束执行还可能把整帧换成内核现场。 */
+     ld t0, 256(sp)
+     csrw sstatus, t0
+     ld t0, 264(sp)
+     csrw sepc, t0
+-    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++    ld t0, 288(sp)
++    csrw sscratch, t0
++    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17
++        ld x\n, (\n * 8)(sp)
++    .endr
++    .irp n,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+         ld x\n, (\n * 8)(sp)
+     .endr
+     ld t0, 40(sp)
+-    ld sp, 16(sp)             /* 再早一步，就失去了这张帧的基址。 */
++    /* sp 一直是帧的基址。要等最后一个临时寄存器读完，才能把它换回目标栈。 */
++    ld sp, 16(sp)
+     sret
+     .size oslab_trap_entry, .-oslab_trap_entry
+     .option pop
+--- lab4-map/src/trap.rs
++++ lab3/src/trap.rs
+@@ -1,4 +1,4 @@
+-//! 时钟打断 S 态的代码。我们只改计数和下一次中断的时刻，sepc 留给 sret 原样用。
++//! 从 trap.S 进来时，寄存器已经存在栈上。改写帧里的 a0 和 sepc，用户程序就能拿到结果、接着走。
+ 
+ use core::arch::global_asm;
+ 
+@@ -17,7 +17,7 @@
+     pub scause: usize,
+     /// 偏移 280。与异常有关的附加信息，例如发生缺页的虚拟地址。
+     pub stval: usize,
+-    /// 偏移 288。这里仅在 S 态执行，汇编将这一格置零。
++    /// 偏移 288。返回 U 态前写入 `sscratch` 的内核栈顶。返回 S 态时为零。
+     pub kernel_sp: usize,
+ }
+ 
+@@ -35,44 +35,31 @@
+     /// 写入 `stvec` 的汇编入口。它保存寄存器，调用分派函数，再从陷阱帧恢复并执行 `sret`。
+     ///
+     /// # Safety
+-    /// 只供硬件陷入时跳转，需要有效的内核栈。
++    /// 只供硬件陷入时跳转，需要有效的内核栈和与当前特权级相符的 `sscratch`。
+     pub fn oslab_trap_entry();
+ }
+ 
+-/// stvec 指向汇编入口。先在这里装好入口，再打开时钟中断。
++/// 内核正在用自己的栈，令 sscratch 为零。进入 U 态以前才把内核栈顶填进去。
+ pub fn install() {
+     unsafe {
+         // 入口按 4 字节对齐，低两位为 0，表示所有陷阱从同一个地址开始。
+-        core::arch::asm!("csrw stvec, {}", in(reg) oslab_trap_entry as *const () as usize);
++        core::arch::asm!("csrw stvec, {0}", in(reg) oslab_trap_entry as *const () as usize, options(nostack));
++        core::arch::asm!("csrw sscratch, zero", options(nostack));
+     }
+ }
+ 
+-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+-/// 自启动以来已经处理的 S 态时钟中断次数。主循环只读，分派函数负责递增。
+-static TICKS: AtomicUsize = AtomicUsize::new(0);
+-
+-/// 返回已处理的中断次数。主循环读取期间，中断随时可能更新下一次读到的值。
+-pub fn count() -> usize {
+-    // 主循环只观察计数本身，无须通过这个值同步其他内存，因此使用 Relaxed。
+-    TICKS.load(Relaxed)
+-}
+-
+-/// 读取硬件 `time` 计数器，返回绝对拍数。平台每毫秒走 10000 拍，与中断次数分别计数。
+-pub fn now() -> u64 {
+-    let value: u64;
+-    // 一条 rdtime 就能读到完整的 64 位计数，无须等待中断。
+-    unsafe { core::arch::asm!("rdtime {}", out(reg) value) };
+-    value
+-}
+-
+-/// 检查 `frame` 是否记录了 S 态时钟中断，更新计数并设置下一次中断，保留原 sepc。
+-/// 收到其他陷阱或固件设置失败时断言会停止本次练习。
++/// 先把 `frame` 交给同步执行入口。其余陷阱只接受时钟中断，未能处理时打印现场并关机。
+ #[unsafe(no_mangle)]
+ extern "C" fn oslab_trap_dispatch(frame: &mut TrapFrame) {
+-    assert_ne!(frame.sstatus & 0x100, 0);
+-    assert_eq!(frame.scause, (1usize << 63) | 5);
+-    // fetch_add 返回旧值。加一得到本次序号，前两次约 1 毫秒后再来，第 3 次推至最大值。
+-    let ticks = TICKS.fetch_add(1, Relaxed) + 1;
+-    let next = if ticks < 3 { now() + 10_000 } else { u64::MAX };
+-    assert_eq!(crate::sbi::oslab_sbi_time_set_timer(next).error, 0);
++    // 先检查是否由内核直接进入了用户态。
++    if crate::user_entry::handle(frame) {
++        return;
++    }
++    // 最高位标明中断，编号 5 表示 S 态时钟。取消旧期限后从原位置继续。
++    if frame.scause == ((1usize << 63) | 5) {
++        crate::time::set_absolute(u64::MAX).expect("停止这一次时钟中断");
++        return;
++    }
++    crate::diagnostic::report(frame);
++    crate::shutdown()
+ }
+--- /dev/null
++++ lab3/src/user_entry.rs
+@@ -0,0 +1,169 @@
++//! 在指定的根页表上运行一段用户代码，退出或出错时回到原来的函数调用处。
++
++use crate::{
++    sv39::{USER_END, USER_START},
++    trap::TrapFrame,
++};
++use core::{
++    arch::global_asm,
++    sync::atomic::{AtomicBool, Ordering},
++};
++
++/// 16 KiB 的独立内核陷阱栈。内部字节数组按 16 字节对齐，栈从末端向低地址增长。
++#[repr(C, align(16))]
++struct Stack([u8; 16384]);
++
++/// 内核调用者的返回现场。汇编把寄存器 x0 到 x31 写到前 256 字节，随后是 `sstatus` 和 `satp`。
++#[repr(C)]
++struct ReturnState {
++    /// 通用寄存器按编号存放。恢复 x1 和 x2 就能找回调用者的返回地址和原栈。
++    x: [usize; 32],
++    /// 进入用户态时关中断前的状态。返回时据此恢复原有的中断开关。
++    sstatus: usize,
++    /// 调用者先前的地址翻译配置，结束用户执行时恢复。
++    satp: usize,
++}
++
++/// 编译期核对 `raw_user.S` 的保存区。即使总大小没变，字段错位也会在这里报错。
++const _: () = {
++    assert!(size_of::<ReturnState>() == 272);
++    assert!(core::mem::offset_of!(ReturnState, sstatus) == 256);
++    assert!(core::mem::offset_of!(ReturnState, satp) == 264);
++};
++
++pub(crate) use crate::lab_api::OslabUserResult as UserResult;
++
++/// 用户陷入时汇编在这里建立陷阱帧。处理帧时只能单独借用 `SAVED`，不能借用整张栈。
++static mut TRAP_STACK: Stack = Stack([0; 16384]);
++/// 同步调用借出的唯一一份返回现场。汇编进入 U 态前写入，`finish` 只在调用仍有效时读取。
++static mut SAVED: ReturnState = ReturnState {
++    x: [0; 32],
++    sstatus: 0,
++    satp: 0,
++};
++/// 保存区和陷阱栈的占用标记。进入用户态前置位，恢复调用者并写好结果才清除。
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++
++global_asm!(include_str!("raw_user.S"));
++
++unsafe extern "C" {
++    /// 保存调用者现场到 `context`，换用 `satp` 指定的页表并从用户地址 `entry` 执行。
++    /// `sp` 是用户栈指针，`kernel_sp` 留给陷入时换栈。
++    /// 汇编恢复原栈后返回 `finish` 留在 a0 的非负退出状态或负错误码。
++    ///
++    /// # Safety
++    /// `context` 必须是独占、对齐且可写的保存区。新旧页表都要映射内核及其栈。
++    /// 陷阱入口必须就绪，`kernel_sp` 指向独立、对齐的内核栈顶，直到本次调用结束。
++    fn oslab_raw_user_run(
++        satp: usize,
++        entry: usize,
++        sp: usize,
++        kernel_sp: usize,
++        context: *mut ReturnState,
++    ) -> i64;
++
++    /// 最后一次 `sret` 的内核目标。这里的 `ret` 按恢复的 ra 回到原调用点。
++    ///
++    /// # Safety
++    /// 只能把此符号用作已恢复内核页表、sp 和 ra 后的返回地址，a0 应包含本次执行的结果。
++    fn oslab_raw_user_resume();
++}
++
++/// 在页对齐的根表 `root` 上同步执行用户代码。`entry` 必须是用户区内的偶地址，
++/// `sp` 按 16 字节对齐，可等于用户区上界。完成后返回 0，并向 `out` 写入状态和原因。
++/// 原因 1 表示正常退出，2 表示出错。参数无效或保存区正忙返回负错误码，不改 `out`。
++///
++/// # Safety
++/// 在本课单核上调用。`root` 是仍然有效的物理根表，保留内核代码、栈和静态区的映射。
++/// 非空 `out` 指向一个对齐、可写的内核对象，调用期间不能再从别处借用它。
++pub(crate) unsafe fn execute_root(
++    root: usize,
++    entry: usize,
++    sp: usize,
++    out: *mut UserResult,
++) -> i32 {
++    // 先核对地址范围和对齐。入口能否取指由实际执行检验，取指异常也有结束结果。
++    if out.is_null()
++        || root % 4096 != 0
++        || !(0x80200000..0x9000_0000).contains(&root)
++        || !(USER_START..USER_END).contains(&entry)
++        || entry % 2 != 0
++        || !(USER_START..=USER_END).contains(&sp)
++        || sp % 16 != 0
++    {
++        return -crate::abi::EINVAL as i32;
++    }
++
++    // 只有一份内核保存区。调用尚未返回时不能再进入一次。
++    if ACTIVE.swap(true, Ordering::Acquire) {
++        return -crate::abi::EBUSY as i32;
++    }
++
++    // 只把地址传给汇编。陷入期间，Rust 还要在这块栈上读写 TrapFrame。
++    let top = (&raw mut TRAP_STACK) as usize + size_of::<Stack>();
++    let saved = &raw mut SAVED;
++    // 模式号 8 放在最高四位。根表地址按 4 KiB 对齐，右移 12 位得到物理页号。
++    let satp = (8usize << 60) | (root >> 12);
++    let status = unsafe { oslab_raw_user_run(satp, entry, sp, top, saved) };
++    unsafe {
++        // 回到内核后，把程序本身的结果与本函数是否完成执行分开报告。
++        out.write(UserResult {
++            status,
++            reason: if status >= 0 { 1 } else { 2 },
++        })
++    };
++    // 已经换回原来的栈，汇编也已返回，这次才算用完保存区。
++    ACTIVE.store(false, Ordering::Release);
++    0
++}
++
++/// 把用户陷阱帧 `frame` 改写为内核返回现场。用 `result` 替换原来的 a0，
++/// 使最后的 `sret` 和 `ret` 能把结果交给 `execute_root`。
++fn finish(frame: &mut TrapFrame, result: i64) {
++    // 从用户态回来，汇编早已填好 SAVED。这里只读，frame 则在另一块内存里。
++    let saved = unsafe { &*(&raw const SAVED) };
++    unsafe { crate::sv39::activate_satp(saved.satp) };
++    frame.x = saved.x;
++    frame.x[10] = result as usize;
++    // SPP 置 1，返回 S 态。把原 SIE 移到 SPIE，留给 sret 恢复。
++    frame.sstatus = (saved.sstatus & !0x122) | 0x100 | ((saved.sstatus & 2) << 4);
++    // 汇编从此帧恢复时将回到内核，sscratch 应重新为零。
++    frame.sepc = oslab_raw_user_resume as *const () as usize;
++    frame.kernel_sp = 0;
++}
++
++/// 判断 `frame` 是否来自这次同步执行。处理后返回真，帧中指定继续用户代码或返回内核调用者。
++/// 其他来源和无法识别的中断返回假，由通用分派函数处理。
++pub fn handle(frame: &mut TrapFrame) -> bool {
++    if !ACTIVE.load(Ordering::Relaxed) || frame.sstatus & 0x100 != 0 {
++        return false;
++    }
++    // 原因 8 是 U 态 ecall，a7 给出调用号，a0 给出 exit 状态。
++    match frame.scause {
++        8 if frame.x[17] == crate::abi::SYS_EXIT => {
++            let code = frame.x[10];
++            // 超出非负有符号 32 位整数范围的状态会使本次执行以 -EINVAL 结束。
++            let result = i32::try_from(code)
++                .map(i64::from)
++                .unwrap_or(-crate::abi::EINVAL);
++            finish(frame, result);
++        }
++        8 => {
++            // 短程序只提供 exit，其他调用返回 -ENOSYS，让用户程序继续。
++            frame.x[10] = (-crate::abi::ENOSYS) as usize;
++            // ecall 占四字节。即使调用号未知，也要跳过它。
++            frame.sepc += 4;
++        }
++        c if c == ((1usize << 63) | 5) => {
++            // 时钟可以打断任意指令。原 sepc 要留给 sret。
++            crate::time::set_absolute(u64::MAX).expect("取消用户程序的时钟失败");
++        }
++        c if c & (1usize << 63) == 0 => {
++            // 同步异常若原地返回可能立即再次触发。保留原始现场供诊断，再结束执行。
++            crate::diagnostic::report(frame);
++            finish(frame, -crate::abi::EFAULT);
++        }
++        _ => return false,
++    }
++    true
++}

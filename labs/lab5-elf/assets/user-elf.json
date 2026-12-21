@@ -1,0 +1,10 @@
+{
+  "elf64": {
+    "allowed_program_header_types": [
+      "PT_LOAD",
+      "PT_NULL",
+      "PT_PHDR",
+      "PT_GNU_STACK"
+    ]
+  }
+}

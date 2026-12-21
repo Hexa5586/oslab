@@ -1,0 +1,138 @@
+--- /dev/null
++++ complete/src/course_run.rs
+@@ -0,0 +1,47 @@
++//! 从上往下就是一次开机的运行顺序。修改菜单选项不会改变这些调用。
++
++/// 完整参考的启动顺序。先在同一次开机中调用各组测试，再给交互程序准备文件和设备。
++/// 每个测试入口都能返回，最后的 shell 退出后由内核关机。关键资源准备失败会进入 panic 处理，串口会留下标记和可取得的源码位置。
++pub fn run() -> ! {
++    // 先准备陷阱入口，再为普通物理页建立内核别名。后面的用户复制要通过这些别名访问页面。
++    crate::trap::install();
++    assert_eq!(unsafe { crate::pages::map_pool() }, 0);
++    // 探测设备只使用静态页表，先让物理页检查数到全部普通页。
++    crate::devices::discover().expect("映射 Virtio 设备窗口");
++    unsafe {
++        crate::lab_api::oslab_judge_lab_1_testcase();
++        crate::lab_api::oslab_judge_lab_2_testcase();
++        crate::lab_api::oslab_judge_lab_3_testcase();
++    }
++    // 实验三先单独观察时钟。随后恢复正常抢占，让需要等待输入的用户任务可以暂停和唤醒。
++    crate::sleep::start_production_preemption();
++    unsafe {
++        crate::lab_api::oslab_judge_lab_4_testcase();
++        crate::lab_api::oslab_judge_lab_5_testcase();
++        crate::lab_api::oslab_judge_lab_6_testcase();
++        crate::lab_api::oslab_judge_lab_7_testcase();
++        crate::lab_api::oslab_judge_lab_8_testcase();
++        crate::lab_api::oslab_judge_lab_9_testcase();
++        crate::lab_api::oslab_judge_lab_10_testcase();
++        crate::lab_api::oslab_judge_lab_11_testcase();
++        // 先完成基础实验，再单独运行实验九的文件扩展组。
++        crate::lab_api::oslab_judge_lab_9_group_extensions_testcase();
++    }
++
++    // 到了这里，键盘队列才从普通页池借页。
++    crate::input::init();
++    crate::uart_write("[参考内核] 开始图形选做公开测试。\n");
++    unsafe { crate::lab_api::oslab_judge_lab_12_testcase() };
++
++    // 用例已经卸载各自的镜像，关闭显示服务。重新挂载后才能启动交互用的 shell。
++    crate::resources::mount_course();
++    // 测试已经结束。用普通的文件调用把 play 放进本次开机的镜像。
++    if unsafe { crate::teaching::run("install-play") }.is_err() {
++        crate::uart_write("没能装入 play，仍可以使用 shell 的其他命令。\n");
++    }
++    // 安装程序已退出。先撤销临时的输入归属，再由 run_shell 把输入交给新建的首任务。
++    assert_eq!(crate::stdio::set_stdin_owner(0), Ok(()));
++    crate::display_submit::init();
++    crate::uart_write("OSLAB_REFERENCE_KERNEL_READY\n");
++    crate::resources::run_shell()
++}
+--- lab12/src/main.rs
++++ complete/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 把键盘和显示接好，再从 shell 启动 mGBA。
++//! 从启动代码接过控制权，在同一次开机里跑完各组用例，再启动 shell。
+ 
+ extern crate alloc;
+ 
+@@ -18,7 +18,7 @@
+ mod elf_loader;
+ mod elf_validate;
+ mod graphics_api;
+-#[path = "../../../lib/virtio/kernel_hal.rs"]
++#[path = "../lib/virtio/kernel_hal.rs"]
+ mod graphics_hal;
+ oslab_virtio_gpu::kernel_session!(gpu_session, crate::graphics_hal::KernelHal);
+ mod input;
+@@ -30,6 +30,10 @@
+ pub mod pages {
+     include!(concat!(env!("OSLAB_TEACHING_DIR"), "/pages-rust.rs"));
+ }
++#[path = "../config/platform.rs"]
++pub mod platform;
++#[path = "../lib/lab_api.rs"]
++pub mod lab_api;
+ mod resources;
+ mod sleep;
+ mod spawn;
+@@ -46,11 +50,8 @@
+ mod uart;
+ mod user_brk;
+ mod user_copy;
++mod course_run;
+ mod user_entry;
+-#[path = "../../../lib/lab_api.rs"]
+-pub mod lab_api;
+-#[path = "../../../config/platform.rs"]
+-pub mod platform;
+ 
+ /// 把 `text` 的 UTF-8 字节依次送往串口。一个汉字可以占多个字节，函数不会自动换行。
+ fn uart_write(text: &str) {
+@@ -76,30 +77,11 @@
+     runtime::oslab_kernel_panic()
+ }
+ 
+-/// 接入显卡和键盘，检查图形与按键，最后给交互程序重新准备显示服务。
++/// 完整参考从这里接手启动汇编准备好的栈、页表和堆，测试完成后进入交互，直到 shell 退出。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 先把设备窗口加入内核页表。寄存器可读以后，驱动才能向设备提交队列。
+-    trap::install();
+-    assert_eq!(unsafe { crate::pages::map_pool() }, 0);
+-    devices::discover().expect("映射 Virtio 设备窗口");
+-    sleep::start_production_preemption();
+-    // 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。
+-    unsafe { lab_api::oslab_judge_lab_9_group_extensions_testcase() };
+-    input::init();
+-    unsafe { lab_api::oslab_judge_lab_12_testcase() };
+-    resources::mount_course();
+-    // 测试已经结束。用普通的文件调用把 play 放进本次开机的镜像。
+-    if unsafe { teaching::run("install-play") }.is_err() {
+-        uart_write("没能装入 play，仍可以使用 shell 的其他命令。\n");
+-    }
+-    stdio::set_stdin_owner(0).expect("撤销原来的前台指定");
+-    display_submit::init();
+-    uart_write(
+-        "[实验十二] 出现 shell 提示符后可输入 mgba pokemon.gba --frames 50，回到 shell 后输入 exit 关机。\n"
+-    );
+-    uart_write("OSLAB_REFERENCE_KERNEL_READY\n");
+-    resources::run_shell()
++    // 测试与交互使用同一个内核。入口顺序决定实际执行什么，评测菜单只决定报告哪些结果。
++    course_run::run()
+ }
+ 
+ /// 给 C 接口发送一个原始字节 `byte`。等到串口能接收再写，不负责补换行。
+--- /dev/null
++++ complete/src/teaching.rs
+@@ -0,0 +1,3 @@
++//! 普通用户程序体验的 S 态接入点。构建器给出教学源码目录，在本模块中编译同一份任务和队列示例。
++// 课程随包提供的试跑入口，按需声明此模块。
++include!(concat!(env!("OSLAB_TEACHING_DIR"), "/kernel-rust.rs"));
+--- /dev/null
++++ complete/src/teaching_pages.rs
+@@ -0,0 +1,3 @@
++//! 页分配体验的 S 态接入点。教学函数通过调用者的管理映射访问两张仍由内核持有的页。
++// 课程随包提供的试跑入口，按需声明此模块。
++include!(concat!(env!("OSLAB_TEACHING_DIR"), "/pages-rust.rs"));

@@ -1,0 +1,736 @@
+--- lab5/src/elf.c
++++ lab6/src/elf.c
+@@ -229,6 +229,9 @@
+     if (!rc)
+         rc = oslab_space_map_zeroed_range(space, USER_STACK_LOW, OSLAB_USER_STACK_SIZE / PAGE_BYTES,
+                                           OSLAB_MEM_USER | OSLAB_MEM_READ | OSLAB_MEM_WRITE);
++    /* 段按地址递增，最后一段的页末就是空堆的起点。 */
++    if (!rc)
++        rc = oslab_space_brk_init(space, image.loads[image.count - 1].page_end);
+ 
+     /* 失败时私有页表记着已经接好的每一页。任务还没得到指向它的句柄。 */
+     if (rc) {
+--- lab5/src/main.c
++++ lab6/src/main.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 从文件装入两个程序。hello 正常结束，cat 缺少文件名。
++ * @brief 在用户程序两次读同一字节之间，回到内核运行一段代码。
+  */
+ 
+ #include "kernel.h"
+@@ -64,14 +64,27 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 验证 ELF 装载和单任务退出。先试 hello，再让没有文件名的 cat 打印用法。 */
++/** @brief 先试用户堆增减，再跟踪一个任务怎样从 yield 之后继续执行直至退出。 */
+ _Noreturn void oslab_main(void) {
+-    /* 装载器需要空闲物理页，用户程序打印和退出都要经过陷阱入口。 */
++    /* 把堆和暂停分开试。若前一项正常而后一项卡住，先看恢复后的指令地址。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+-    if (teaching_run("hello") || teaching_run("cat"))
+-        kernel_fail("检查 ELF 的载入过程、write 和 exit");
+-    oslab_judge_lab_5_testcase();
++    if (teaching_run("heap"))
++        kernel_fail("伸缩用户堆失败");
++    uint64_t id = 0;
++    /* 这次自己分开执行 create、run_once 和 join，观察中间停下的地方。 */
++    if (teaching_create("teaching/pause.elf", 0, NULL, &id))
++        kernel_fail("创建暂停示例失败");
++    if (oslab_task_run_once())
++        kernel_fail("运行第一个回合失败");
++    oslab_printf("[内核] 第一次 run_once 已返回\n");
++    int32_t status = -1;
++    uint32_t reason = 0;
++    int32_t rc = oslab_task_join(id, &status, &reason);
++    oslab_printf("[内核] join=%d reason=%u status=%d\n", rc, reason, status);
++    if (rc || reason != 1 || status)
++        kernel_fail("任务没有从 yield 之后正常运行到退出");
++    oslab_judge_lab_6_testcase();
+     kernel_shutdown();
+ }
+--- lab5/src/memory.c
++++ lab6/src/memory.c
+@@ -663,3 +663,58 @@
+     space_activate_satp((UINT64_C(8) << 60) | (root >> 12));
+     return 0;
+ }
++
++/**
++ * @brief 登记用户堆的最低地址和当前堆尾，初始大小为零，不分配页。
++ * @param handle 待初始化的有效空间句柄。
++ * @param initial 按页对齐的字节地址，范围从 USER_LOW 到 USER_GUARD，包含两端。
++ * @return 成功返回 0。空句柄或地址不合法返回 -22，重复初始化返回 -17，原记录不变。
++ */
++int32_t oslab_space_brk_init(void *handle, uint64_t initial) {
++    Space *space = handle;
++    if (space == NULL || initial < USER_LOW || initial > USER_GUARD || (initial & 4095) != 0)
++        return -22;
++    if (space->heap_ready)
++        return -17;
++    /* 所有检查都通过后才一起设置三个字段，此时区间 [initial, initial) 为空。 */
++    space->heap_ready = true;
++    space->heap_min = initial;
++    space->heap_break = initial;
++    return 0;
++}
++
++/**
++ * @brief 查询或按字节调整用户堆的右端点，堆内不包括该地址。
++ * @param handle 已初始化堆的有效空间句柄。
++ * @param requested 为 0 时查询，否则指定目标堆尾，允许从 heap_min 到 USER_GUARD。
++ * @return 成功返回实际堆尾。越界、冲突或内存不足时返回原值，空句柄或未初始化返回 0。
++ */
++uint64_t oslab_space_brk(void *handle, uint64_t requested) {
++    Space *space = handle;
++    if (space == NULL || !space->heap_ready)
++        return 0;
++    uint64_t old = space->heap_break;
++    if (requested == 0 || requested == old || requested < space->heap_min ||
++        requested > USER_GUARD)
++        return old;
++    /* 堆尾挪动一个字节，有时跨过了页边界，有时整张页都能沿用。 */
++    uint64_t old_end = (old + 4095) & ~UINT64_C(4095),
++             new_end = (requested + 4095) & ~UINT64_C(4095);
++    if (new_end > old_end) {
++        /* 只给新覆盖的整页建立可读写的用户映射，遇到别的映射也不能覆盖。 */
++        if (zero_range(space, old_end, (new_end - old_end) / PAGE_BYTES,
++                       OSLAB_MEM_READ | OSLAB_MEM_WRITE | OSLAB_MEM_USER) != 0)
++            return old;
++    } else {
++        /* 从新上界开始回收。两次取整上界相等时循环为空，原页里的数据保持不变。 */
++        for (uint64_t address = new_end; address < old_end; address += 4096) {
++            uint64_t pa;
++            if (unmap_user(space, address, &pa) != 0 ||
++                physical_free(pa, user_owner(space)) != 0)
++                kernel_fail("回收用户堆失败");
++        }
++    }
++    /* 页表和归属都处理完才提交精确到字节的新堆尾。 */
++    space->heap_break = requested;
++    return requested;
++}
+--- lab5/src/memory.h
++++ lab6/src/memory.h
+@@ -14,6 +14,9 @@
+ typedef struct space {
+     uint64_t root;  /**< 根页表的物理页首地址。每个空间独占一张。 */
+     bool task_owned;  /**< 装入程序时创建的空间只能由任务回收。 */
++    bool heap_ready;  /**< 为 true 后才可使用堆尾记录，防止重复初始化抹掉旧状态。 */
++    uint64_t heap_min,  /**< 初始堆尾的虚拟地址，按页对齐，收缩时不能越过。 */
++        heap_break;     /**< 当前堆尾的字节地址，指向用户堆之后的第一个字节。 */
+ } Space;  /**< 内核通过此类型访问句柄背后的地址空间。 */
+ 
+ /**
+--- lab5/src/raw_user.S
++++ lab6/src/raw_user.S
+@@ -10,7 +10,7 @@
+     .type oslab_raw_user_run,@function
+ /** @brief 保存调用者并通过 sret 进入一段用户代码，退出或故障后从 resume 返回。
+  * a0 为目标 satp，a1 为用户入口，a2 为用户 sp，a3 为下次陷入使用的内核栈顶。
+- * a4 指向可写的内核现场。a5 指向用户栈上的 argv，转交给用户 a1。
++ * a4 指向可写的内核现场。用户从清零的通用寄存器和指定的 sp 开始执行。
+  */
+ oslab_raw_user_run:
+     /* a4 指向本次调用的保存区。下次陷入时，用户寄存器会存到另一张栈上。 */
+@@ -40,10 +40,9 @@
+     li t0, 0x20
+     csrs sstatus, t0
+ 
+-    /* ELF 任务的 argc 为 0，argv 由 S 态调用者传入 a5。清掉其余内核地址。 */
++    /* 这里只传用户栈顶。清掉调用参数里的页表、内核栈和保存区地址。 */
+     mv sp, a2
+-    mv a1, a5
+-    .irp n,1,3,4,5,6,7,8,9,10,12,13,14,15
++    .irp n,1,3,4,5,6,7,8,9,10,11,12,13,14,15
+         mv x\n, zero
+     .endr
+     .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+--- /dev/null
++++ lab6/src/services.c
+@@ -0,0 +1,34 @@
++/** @file
++ * @brief 程序说要写 count 个字节。用户缓冲区可以很大，内核中转用的数组只要 128 字节。
++ */
++#include "services.h"
++
++/**
++ * @brief 把用户缓冲区的全部字节发到串口。先核对整段可读，避免第二页错误时第一页已经发出。
++ * @param fd 标准输出为 1，标准错误为 2，两者都使用同一串口。
++ * @param address 当前任务的源缓冲区首地址。
++ * @param count 请求写出的字节数，0 表示不访问源地址。
++ * @return 成功返回 count。描述符不合要求返回 -EBADF，地址回绕或不可读返回相应负错误码。
++ */
++int64_t write_output(uint64_t fd, uint64_t address, size_t count) {
++    if (fd != 1 && fd != 2)
++        return -OSLAB_EBADF;
++    Space *space = task_current_space();
++    int rc = user_validate(space, address, count, false);
++    if (rc)
++        return rc;
++    /* 用定长内核数组分批中转，用户提供的长度再大也只占用 128 字节的中转空间。 */
++    uint8_t bytes[128];
++    for (size_t done = 0; done < count;) {
++        /* 最后一批可能不足 128 字节，只复制和发送尚未处理的部分。 */
++        size_t n = count - done;
++        if (n > sizeof(bytes))
++            n = sizeof(bytes);
++        /* 验证和复制之间没有切换任务，已经验证过的映射若消失，说明内核状态出错。 */
++        if (user_copy_in(space, bytes, address + done, n))
++            kernel_fail("刚检查过的输出地址应当可读");
++        uart_write(bytes, n);
++        done += n;
++    }
++    return (int64_t)count;
++}
+--- /dev/null
++++ lab6/src/services.h
+@@ -0,0 +1,18 @@
++/** @file
++ * @brief 陷阱入口用这些函数处理串口调用。
++ */
++
++#ifndef REFERENCE_SERVICES_H
++#define REFERENCE_SERVICES_H
++#include "task.h"
++#include "memory.h"
++
++/**
++ * @brief 把当前任务提供的字节全部发往串口。验证整段源缓冲区后才发送第一批。
++ * @param fd 标准输出 1 或标准错误 2。
++ * @param address 用户源地址，长度为 0 时不访问。
++ * @param count 要写出的字节数。
++ * @return 成功返回 count，描述符错误返回 -EBADF，用户地址无效返回负错误码。
++ */
++int64_t write_output(uint64_t fd, uint64_t address, size_t count);
++#endif
+--- lab5/src/task.c
++++ lab6/src/task.c
+@@ -1,29 +1,84 @@
+ /** @file
+- * @brief 先让一个无参数程序跑到结束。程序退出时留下结果，等 join 来取走并回收。
++ * @brief 内核和一个用户程序轮流使用处理器。把两处 oslab_task_switch 的参数排在一起看，一边保存的恰好是另一边要恢复的。
+  */
+ 
+ #include "task.h"
++
++/** @brief 每个任务保留 32 KiB 内核栈，容纳陷阱帧以及让出处理器时尚未返回的函数调用。 */
++#define STACK_SIZE (32 * 1024)
++
++/** @brief 内核换栈时由 task_switch.S 保存的调用现场。用户态寄存器另存在任务栈上的陷阱帧中。 */
++struct context {
++    uint64_t ra, /**< ret 跳转的内核地址。首次指向入口，以后指向上次切换的下一条指令。 */
++        sp,      /**< 与 ra 配套的内核栈指针，恢复后仍能访问原来的局部变量。 */
++        s[12];   /**< 按调用约定由被调函数保持的 s0 到 s11，每个寄存器占 8 字节。 */
++};
++
++/* task_switch.S 先存 ra 和 sp，再从偏移 16 起保存 s0 到 s11。 */
++_Static_assert(offsetof(struct context, ra) == 0, "ra 的偏移须与汇编一致");
++_Static_assert(offsetof(struct context, sp) == 8, "sp 的偏移须与汇编一致");
++_Static_assert(offsetof(struct context, s) == 16, "s 的偏移须与汇编一致");
++_Static_assert(sizeof(struct context) == 112, "内核现场须与汇编一致");
+ 
+ /** @brief 本阶段只有一个任务槽。创建时占用，退出只留下结果，等 join 收走后才空闲。 */
+ static struct {
+-    bool present,                    /**< 已成功创建且尚未回收，即使退出也暂时为真。 */
+-        running,                     /**< 处理器正在执行此程序或处理它的陷阱。 */
+-        exited;                      /**< 退出结果已经有效，不能再次运行。 */
+-    uint64_t id;                     /**< 本次占用分配的任务号，供 join 识别旧号码。 */
+-    struct loaded_program program;   /**< 任务私有地址空间和第一次进入 U 态所需的参数。 */
+-    struct oslab_user_result result; /**< 执行结束后留给 join 的状态和原因。 */
++    bool present,                           /**< 已成功创建且尚未回收，即使退出也暂时为真。 */
++        current,                            /**< 处理器正在执行此程序或处理它的陷阱。 */
++        exited;                             /**< 退出结果已经有效，不能再次运行。 */
++    uint64_t id;                            /**< 本次占用分配的任务号，供 join 识别旧号码。 */
++    int32_t status;                         /**< 退出状态，正常时为低八位退出码，异常时为 128 加异常码低八位。 */
++    uint32_t reason;                        /**< 退出原因，1 表示 exit，2 表示用户同步异常。 */
++    struct loaded_program program;          /**< 任务私有地址空间和第一次进入 U 态所需的参数。 */
++    struct context context;                 /**< 调度到本槽时由汇编恢复的内核现场。 */
++    _Alignas(16) uint8_t stack[STACK_SIZE]; /**< 内核栈向低地址增长，栈顶满足 16 字节对齐。 */
+ } task; /**< 唯一的任务记录。内核启动时各字段为零，表示空槽。 */
+ 
+ /** @brief 下次创建成功要发的任务号。只使用有符号 64 位数的正值范围，保留负数给错误码。 */
+ static uint64_t next_id = 1;
++/** @brief run_once 调用者的保存区。任务让出或退出时靠它回到原栈。 */
++static struct context caller;
++
++/**
++ * @brief 汇编先保存当前内核现场，再按另一份现场换栈。原现场再次被选中时此调用才返回。
++ * @param old 可写的当前现场，调用期间不得移动。
++ * @param next 要恢复的独立现场，须有有效的内核返回地址和栈指针。
++ */
++extern void oslab_task_switch(struct context *old, const struct context *next);
++
++/**
++ * @brief 首次用 sret 进入任务。汇编清理多余寄存器，之后发生陷阱才回到内核。
++ * @param entry 写入 sepc 的用户入口地址。
++ * @param sp 用户初始栈指针。a1 取 sp + 8，指向 argv 表。
++ * @param kernel_sp 从用户态陷入时由 sscratch 取回的内核栈顶。
++ * @param argc 放入 a0 的参数个数。这里固定为 0。
++ */
++extern _Noreturn void oslab_task_enter(uint64_t entry, uint64_t sp, uint64_t kernel_sp,
++                                       uint64_t argc);
+ 
+ /**
+  * @brief 为当前任务的系统调用借用地址空间。
+  * @return 任务正在运行时返回其空间，否则返回 NULL。借用者不得销毁它。
+  */
+ Space *task_current_space(void) {
+-    /* 只有同步执行期间，write 才能用这个地址空间解释用户指针。 */
+-    return task.running ? task.program.space : NULL;
++    /* 交出处理器之后任务仍占槽，但此时已经切回启动页表。 */
++    return task.current ? task.program.space : NULL;
++}
++
++/**
++ * @brief 取得正在占用处理器的任务号。
++ * @return 本次启动内唯一的正整数。控制权在内核调用者手中时返回 0。
++ */
++uint64_t task_current_id(void) {
++    /* 即使任务还占着槽，yield 到下一次 run_once 之间也没有当前任务号。 */
++    return task.current ? task.id : 0;
++}
++
++/** @brief 第一次切换用预设的 ra 进入这里，读取当前 sp 留作下次陷入时的栈顶。 */
++static _Noreturn void enter(void) {
++    uint64_t sp;
++    /* 此处已在任务的内核栈上。用户栈指针另取自装载结果，两者不能混用。 */
++    __asm__ volatile("mv %0,sp" : "=r"(sp));
++    oslab_task_enter(task.program.entry, task.program.sp, sp, 0);
+ }
+ 
+ /**
+@@ -49,10 +104,13 @@
+     int rc = elf_load(elf, bytes, &program);
+     if (rc)
+         return rc;
++    memset(&task, 0, sizeof task);
+     task.present = true;
+-    task.running = task.exited = false;
+     task.id = next_id++;
+     task.program = program;
++    /* 第一次切入时没有上次调用可恢复，先构造出 ret 所需的入口地址和栈顶。 */
++    task.context =
++        (struct context){.ra = (uintptr_t)enter, .sp = (uintptr_t)task.stack + STACK_SIZE};
+     *out = task.id;
+     return 0;
+ }
+@@ -74,21 +132,61 @@
+ }
+ 
+ /**
++ * @brief 让任务运行到一次 yield 或退出，恢复内核调用者的页表和栈。
++ * @return 成功返回 0。没有任务、已经在运行或已经退出返回 -OSLAB_EBUSY。
++ */
++int32_t oslab_task_run_once(void) {
++    if (!task.present || task.current || task.exited)
++        return -OSLAB_EBUSY;
++    /* 首次从 enter 开始，以后接在上次让出时的换栈处。 */
++    task.current = true;
++    oslab_space_activate(task.program.space);
++    oslab_task_switch(&caller, &task.context);
++    return 0;
++}
++
++/**
+  * @brief 执行唯一的任务到结束，退出后仍需 join 回收。
+- * @return 正常取得终态返回 0。槽为空、正在运行或已退出返回 -OSLAB_EBUSY，进入用户态失败则传回相应错误。
++ * @return 正常取得终态返回 0。槽为空、正在运行或已退出返回 -OSLAB_EBUSY。
+  */
+ int32_t oslab_task_run(void) {
+-    if (!task.present || task.running || task.exited)
++    if (!task.present || task.current || task.exited)
+         return -OSLAB_EBUSY;
+-    /* 进入用户态之前先标记正在运行，write 才能根据这个标志借到用户页表。 */
+-    task.running = true;
+-    int rc = user_execute_task_root(task.program.space->root, task.program.entry,
+-                                    task.program.sp, &task.result);
+-    /* 汇编已返回原栈。只有真正执行过用户程序，result 才有可交给 join 的值。 */
+-    task.running = false;
+-    if (!rc)
+-        task.exited = true;
+-    return rc;
++    /* yield 只结束一轮，重新进入 run_once 才能继续执行原来的任务。 */
++    while (!task.exited) {
++        int rc = oslab_task_run_once();
++        if (rc)
++            return rc;
++    }
++    return 0;
++}
++
++/** @brief 先切回启动页表，再把 CPU 交给 run_once 的调用者。任务下次被选中时才从这里返回。 */
++static void return_to_caller(void) {
++    /* 两个内核栈都映射在高半区。换回启动页表后仍可安全访问当前栈。 */
++    task.current = false;
++    oslab_space_activate(NULL);
++    oslab_task_switch(&task.context, &caller);
++}
++
++/** @brief 把处理器交回内核调用者。再次运行此任务时，从这里继续返回。 */
++void task_yield_current(void) {
++    /* 保留任务的内核现场，不写退出结果，下一轮仍可从这次调用后继续。 */
++    return_to_caller();
++}
++
++/**
++ * @brief 保存退出结果并永久交出处理器。换回调用者的栈后才能回收本任务。
++ * @param status 正常退出码，或 128 加同步异常码的低八位。
++ * @param reason 正常退出为 1，用户异常为 2，供 join 区分状态的来源。
++ */
++_Noreturn void task_exit_current(int32_t status, uint32_t reason) {
++    /* 先把结果放在槽内。交出处理器后，内核只能通过这个槽取回它。 */
++    task.status = status;
++    task.reason = reason;
++    task.exited = true;
++    return_to_caller();
++    kernel_fail("退出的任务再次进入");
+ }
+ 
+ /**
+@@ -114,48 +212,8 @@
+     int rc = space_destroy(task.program.space);
+     if (rc)
+         return rc;
+-    *out_status = (int32_t)task.result.status;
+-    *out_reason = (uint32_t)task.result.reason;
++    *out_status = task.status;
++    *out_reason = task.reason;
+     memset(&task, 0, sizeof task);
+     return 0;
+ }
+-
+-/**
+- * @brief 检查完整源区间后分批向串口发送，避免后一页不可读却已经发出前一页。
+- * @param fd 标准输出 1 或标准错误 2。
+- * @param address 源缓冲区的用户虚拟地址。
+- * @param count 要发送的字节数，0 表示不发送。
+- * @return 成功返回字节数，描述符或地址无效返回负错误码。
+- */
+-static int64_t write_output(uint64_t fd, uint64_t address, size_t count) {
+-    if (fd != 1 && fd != 2)
+-        return -OSLAB_EBADF;
+-    Space *space = task_current_space();
+-    int rc = user_validate(space, address, count, false);
+-    if (rc)
+-        return rc;
+-    /* 用固定小数组中转，用户请求再长也不扩大内核栈占用。 */
+-    uint8_t bytes[128];
+-    for (size_t done = 0; done < count;) {
+-        size_t n = count - done;
+-        if (n > sizeof(bytes))
+-            n = sizeof(bytes);
+-        if (user_copy_in(space, bytes, address + done, n))
+-            kernel_fail("已验证的输出映射变化");
+-        uart_write(bytes, n);
+-        done += n;
+-    }
+-    return (int64_t)count;
+-}
+-
+-/**
+- * @brief 从同步执行的 ELF 程序接收非 exit 调用。
+- * @param frame a7 保存调用号，a0 到 a2 分别给出文件描述符、用户地址和字节数。
+- * @return write 返回实际字节数或负错误码，其他调用返回 -OSLAB_ENOSYS。
+- */
+-int64_t user_syscall(struct trap_frame *frame) {
+-    /* a7 选择调用。exit 已在用户态返回路径中处理，这里只认 write。 */
+-    if (frame->x[17] == OSLAB_SYS_WRITE)
+-        return write_output(frame->x[10], frame->x[11], frame->x[12]);
+-    return -OSLAB_ENOSYS;
+-}
+--- lab5/src/task.h
++++ lab6/src/task.h
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 任务从 ELF 得到自己的地址空间、第一条指令和用户栈。
++ * @brief 用户程序有自己的栈。陷入内核以后，还有另一份栈要随任务一起保留。
+  */
+ 
+ #ifndef REFERENCE_TASK_H
+@@ -31,20 +31,18 @@
+ Space *task_current_space(void);
+ 
+ /**
+- * @brief 为正在运行的 ELF 程序处理 exit 以外的调用。
+- * @param frame 用户陷阱帧，a7 为调用号，a0 至 a2 为 write 的参数。
+- * @return 成功返回写出的字节数，失败返回负错误码，未知调用返回 -OSLAB_ENOSYS。
++ * @brief 取得正在占用处理器的任务号。
++ * @return 本次启动内唯一的正整数。控制权在内核调用者手中时返回 0。
+  */
+-int64_t user_syscall(struct trap_frame *frame);
++uint64_t task_current_id(void);
++
++/** @brief 把处理器交回内核调用者。再次运行此任务时，从这里继续返回。 */
++void task_yield_current(void);
+ 
+ /**
+- * @brief 借用同步入口执行无参数 ELF，按任务约定整理退出状态。
+- * @param root 任务私有根页表的物理地址，运行期间保持有效。
+- * @param entry 已装载的用户入口虚拟地址。
+- * @param sp 指向 argc 的用户栈地址，sp + 8 处是空的 argv 表。
+- * @param out 成功时写入低八位退出码或 128 加异常码低八位，并写入原因。
+- * @return 执行完成返回 0。保存区占用或参数错误时返回负错误码，保留原结果。
++ * @brief 保存退出结果并永久交出处理器。换回调用者的栈后才能回收本任务。
++ * @param status 正常退出码，或 128 加同步异常码的低八位。
++ * @param reason 正常退出为 1，用户异常为 2，供 join 区分状态的来源。
+  */
+-int user_execute_task_root(uint64_t root, uint64_t entry, uint64_t sp,
+-                           struct oslab_user_result *out);
++_Noreturn void task_exit_current(int32_t status, uint32_t reason);
+ #endif
+--- /dev/null
++++ lab6/src/task_switch.S
+@@ -0,0 +1,64 @@
++/** @file
++ * @brief 在两个内核栈之间切换，并为第一次运行的任务准备用户寄存器。
++ */
++    .section .text.oslab_task_switch,"ax",@progbits
++    .option push
++    .option norelax
++    .option norvc
++    .balign 4
++    .globl oslab_task_switch
++    .type oslab_task_switch,@function
++/** @brief 把这次内核调用暂停在一个栈上，转到另一个栈继续执行。
++ * a0 指向可写的旧上下文，a1 指向准备好的新上下文。两者都按 ra、sp、s0 至 s11 排列。
++ * 调用约定允许临时寄存器被覆盖。下一次有人恢复旧上下文时，本次调用才会返回。
++ */
++oslab_task_switch:
++    /* a0 指向当前任务的保存区。用户陷阱帧留在它自己的内核栈上。 */
++    sd ra, 0(a0)
++    sd sp, 8(a0)
++    .irp n,0,1,2,3,4,5,6,7,8,9,10,11
++        sd s\n, ((\n + 2) * 8)(a0)
++    .endr
++
++    /* 从 a1 取回下一任务的现场。ret 用的是下一任务的 ra。 */
++    ld ra, 0(a1)
++    ld sp, 8(a1)
++    .irp n,0,1,2,3,4,5,6,7,8,9,10,11
++        ld s\n, ((\n + 2) * 8)(a1)
++    .endr
++    ret
++    .size oslab_task_switch, .-oslab_task_switch
++
++    .section .text.oslab_task_enter,"ax",@progbits
++    .balign 4
++    .globl oslab_task_enter
++    .type oslab_task_enter,@function
++/** @brief 首次进入新程序，目标页表和用户栈布局已由调用者准备。
++ * a0 是用户入口，a1 是含参数表的用户 sp，a2 是陷入用的内核栈顶，a3 是 argc。
++ * 第一次返回直接执行用户代码，后续恢复由陷阱出口负责。
++ */
++oslab_task_enter:
++    /* a2 保存下次陷入要用的内核栈顶。a0 是第一条用户指令的地址。 */
++    csrw sscratch, a2
++    csrw sepc, a0
++    /* 清除 SPP，设置 SPIE。sret 据此返回用户态并恢复中断使能。 */
++    li t0, 0x100
++    csrc sstatus, t0
++    li t0, 0x20
++    csrs sstatus, t0
++
++    /* 栈首是 argc，随后是 argv。只把 sp、a0 和 a1 传给新程序。 */
++    mv sp, a1
++    mv a0, a3
++    addi a1, sp, 8
++    .irp n,1,3,4,5,6,7,8,9,12,13,14,15
++        mv x\n, zero
++    .endr
++    .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++        mv x\n, zero
++    .endr
++    fence.i
++    sret
++    .size oslab_task_enter, .-oslab_task_enter
++    .option pop
++    .section .note.GNU-stack,"",@progbits
+--- lab5/src/trap.c
++++ lab6/src/trap.c
+@@ -1,14 +1,14 @@
+ /** @file
+- * @brief 从 trap.S 进来时，寄存器已经存在栈上。改写帧里的 a0 和 sepc，用户程序就能拿到结果、接着走。
++ * @brief 一次陷阱可能来自正在运行的任务，也可能来自内核单独执行的用户程序。先看谁正在用这张栈。
+  */
+ 
+-#include "kernel.h"
++#include "services.h"
+ 
+ /** @brief trap.S 提供的硬件入口。按寄存器编号保存现场，调用分派函数，再按帧中指定的位置 sret。 */
+ extern void oslab_trap_entry(void);
+ 
+ /**
+- * @brief 先处理同步执行的用户程序。其余陷阱只接受时钟中断，其他情况报告后停机。
++ * @brief 分派用户程序和内核的陷阱。时钟可能打断任意指令，只有用户 ecall 要跳过四字节。
+  * @param frame 汇编保存在内核栈上的现场。处理后汇编从同一份帧中取得返回位置与寄存器。
+  */
+ void oslab_trap_dispatch(struct trap_frame *frame);
+@@ -49,7 +49,41 @@
+ }
+ 
+ /**
+- * @brief 先处理同步执行的用户程序。其余陷阱只接受时钟中断，其他情况报告后停机。
++ * @brief 按 a7 分派任务的 ecall，只有 exit 永久离开用户程序。
++ * @param frame 从 a0 开始取参数。返回前将结果或负错误码写回帧的 a0，并越过 ecall。
++ */
++static void syscall(struct trap_frame *frame) {
++    uint64_t number = frame->x[17];
++    int64_t result;
++    /* ecall 占 4 字节。即使调用号未知，也要跳到它后面。 */
++    frame->sepc += 4;
++    switch (number) {
++    case OSLAB_SYS_EXIT:
++        /* 任务接口只取退出状态的低八位。后面的 1 表示主动退出。 */
++        task_exit_current((uint8_t)frame->x[10], 1);
++    case OSLAB_SYS_BRK:
++        /* brk 直接返回堆顶地址。用当前任务自己的空间解释 a0。 */
++        result = (int64_t)oslab_space_brk(task_current_space(), frame->x[10]);
++        break;
++    case OSLAB_SYS_YIELD:
++        result = 0;
++        break;
++    case OSLAB_SYS_WRITE:
++        result = write_output(frame->x[10], frame->x[11], frame->x[12]);
++        break;
++    default:
++        result = -OSLAB_ENOSYS;
++        break;
++    }
++
++    /* 换栈之前把返回值写入原来的帧。任务再被选中，汇编就从这里恢复 a0。 */
++    frame->x[10] = (uint64_t)result;
++    if (number == OSLAB_SYS_YIELD)
++        task_yield_current();
++}
++
++/**
++ * @brief 分派用户程序和内核的陷阱。时钟可能打断任意指令，只有用户 ecall 要跳过四字节。
+  * @param frame 汇编保存在内核栈上的现场。处理后汇编从同一份帧中取得返回位置与寄存器。
+  */
+ void oslab_trap_dispatch(struct trap_frame *frame) {
+@@ -57,11 +91,15 @@
+     if (user_handle_trap(frame))
+         return;
+     /* 最高位为 1 表示中断，低位的 5 表示 S 态时钟。这里先取消它，保留原 sepc。 */
+-    if (frame->scause == ((UINT64_C(1) << 63) | 5)) {
+-        if (oslab_sbi_time_set_timer(UINT64_MAX).error)
+-            kernel_fail("清除时钟中断失败");
+-        return;
++    if (frame->scause == ((UINT64_C(1) << 63) | 5))
++        (void)oslab_sbi_time_set_timer(UINT64_MAX);
++    else if (frame->scause == 8 && !(frame->sstatus & 0x100))
++        syscall(frame);
++    else {
++        trap_report(frame);
++        /* 只有当前任务自己的同步异常能按任务退出处理。其余情况缺少安全的恢复点。 */
++        if (!(frame->sstatus & 0x100) && !(frame->scause >> 63) && task_current_id())
++            task_exit_current(128 + (int32_t)(frame->scause & 255), 2);
++        kernel_fail("无法处理这次陷阱");
+     }
+-    trap_report(frame);
+-    kernel_fail("无法处理这次陷阱");
+ }
+--- lab5/src/user_entry.c
++++ lab6/src/user_entry.c
+@@ -2,7 +2,7 @@
+  * @brief 在指定的根页表上执行一段用户程序。用户代码退出或出错时，让最后一次 sret 回到内核的返回指令。
+  */
+ 
+-#include "task.h"
++#include "memory.h"
+ 
+ /** @brief 内核调用者的原始现场，raw_user.S 在进入用户态之前保存。与用户陷阱帧分开存放。 */
+ struct return_state {
+@@ -19,8 +19,6 @@
+ /** @brief 一次同步执行独占的内核存储。用户程序运行期间，调用者的原栈保持不动。 */
+ static struct {
+     bool active;                       /**< 从占用现场一直到写好结果为真，也用于拒绝重入。 */
+-    bool task_mode;                    /**< 区分无参数 ELF 任务与内核直接执行的短程序。 */
+-    uint64_t terminal_cause;           /**< 同步异常时保存原始 scause，任务模式用它换算退出状态。 */
+     struct return_state saved;         /**< 原调用现场。进入 U 态后只读，到本次返回为止。 */
+     _Alignas(16) uint8_t stack[16384]; /**< 独立的 16 KiB 陷阱栈，栈顶按 16 字节对齐。 */
+ } execution; /**< 全机共用这一份保存区，同一时刻只容纳一次同步调用。 */
+@@ -32,12 +30,10 @@
+  * @param sp 作为 x2 的初始用户栈指针。
+  * @param kernel_sp 存入 sscratch 的内核栈顶，供 trap.S 换栈。
+  * @param context 可写的调用者现场，返回前不得覆盖。
+- * @param argv 无参数 ELF 传 sp + 8，短程序传 0，汇编把它放入 a1。
+  * @return 返回 finish 留在 a0 的非负退出状态或负错误码。
+  */
+ extern int64_t oslab_raw_user_run(uint64_t satp, uint64_t entry, uint64_t sp,
+-                                  uint64_t kernel_sp, struct return_state *context,
+-                                  uint64_t argv);
++                                  uint64_t kernel_sp, struct return_state *context);
+ 
+ /** @brief 最后一次 sret 的目标。此时已恢复调用者的 ra、sp 和页表，ret 直接返回原调用点。 */
+ extern void oslab_raw_user_resume(void);
+@@ -61,13 +57,10 @@
+ 
+     /* 只有一份 saved 和一张陷阱栈，须等本次调用返回以后才能再借。 */
+     execution.active = true;
+-    execution.terminal_cause = 0;
+     /* 模式号 8 放在最高四位。根表按 4 KiB 对齐，右移 12 位换成物理页号。 */
+     uint64_t satp = (UINT64_C(8) << 60) | (root >> 12);
+     uintptr_t top = (uintptr_t)execution.stack + sizeof execution.stack;
+-    /* 无参任务的 argc 为 0。紧跟在它后面的是 argv 表的空指针。 */
+-    uint64_t argv = execution.task_mode ? sp + 8 : 0;
+-    int64_t status = oslab_raw_user_run(satp, entry, sp, top, &execution.saved, argv);
++    int64_t status = oslab_raw_user_run(satp, entry, sp, top, &execution.saved);
+     /* 已回到原页表。汇编的返回值描述程序结果，本函数返回的 0 表示这次执行已经完成。 */
+     *out = (struct oslab_user_result){status, status >= 0 ? 1 : 2};
+     /* 至此才可让下一次调用复用保存区和陷阱栈。 */
+@@ -122,13 +115,11 @@
+     if (frame->scause == 8) {
+         if (frame->x[17] == OSLAB_SYS_EXIT) {
+             uint64_t code = frame->x[10];
+-            /* 只有任务取低八位。实验三直接调用 exit(4660) 时要保留整个数。 */
+-            if (execution.task_mode)
+-                code = (uint8_t)code;
++            /* 保留整个非负的 32 位有符号状态。超出范围时用 -EINVAL 结束这次执行。 */
+             finish(frame, code <= INT32_MAX ? (int64_t)code : -OSLAB_EINVAL);
+         } else {
+-            int64_t result = execution.task_mode ? user_syscall(frame) : -OSLAB_ENOSYS;
+-            frame->x[10] = (uint64_t)result;
++            /* 同步执行只提供 exit。其他调用把错误交给用户处理，程序仍可继续。 */
++            frame->x[10] = (uint64_t)-OSLAB_ENOSYS;
+             /* ecall 占 4 字节，返回时要跳过它。 */
+             frame->sepc += 4;
+         }
+@@ -138,7 +129,6 @@
+             kernel_fail("取消用户程序的时钟失败");
+     } else if (!(frame->scause >> 63)) {
+         /* 同步异常若照原 sepc 返回，可能立刻重复触发。先记录原始现场，再终止这次执行。 */
+-        execution.terminal_cause = frame->scause;
+         trap_report(frame);
+         finish(frame, -OSLAB_EFAULT);
+     } else {
+@@ -146,25 +136,3 @@
+     }
+     return true;
+ }
+-
+-/**
+- * @brief 借用同步入口执行无参数 ELF，按任务约定整理退出状态。
+- * @param root 任务私有根页表的物理地址，运行期间保持有效。
+- * @param entry 已装载的用户入口虚拟地址。
+- * @param sp 指向 argc 的用户栈地址，sp + 8 处是空的 argv 表。
+- * @param out 成功时写入低八位退出码或 128 加异常码低八位，并写入原因。
+- * @return 执行完成返回 0。保存区占用或参数错误时返回负错误码，保留原结果。
+- */
+-int user_execute_task_root(uint64_t root, uint64_t entry, uint64_t sp,
+-                           struct oslab_user_result *out) {
+-    if (execution.active)
+-        return -OSLAB_EBUSY;
+-    /* 标志只在同步执行期间有效，返回前还原它，下一次短程序仍按原约定运行。 */
+-    execution.task_mode = true;
+-    int rc = user_execute_root(root, entry, sp, out);
+-    execution.task_mode = false;
+-    /* 任务接口要把异常原因折算为状态值，不能把同步入口的负错误码直接留给 join。 */
+-    if (!rc && out->reason == 2)
+-        out->status = (int64_t)(128 + (execution.terminal_cause & 255));
+-    return rc;
+-}

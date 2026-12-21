@@ -1,0 +1,44 @@
+\subsection{一帧里只改一个参数}
+从一块可读的蓝色缓冲区开始。正常参数是宽 64、高 64、格式 1、长度 16384 字节。前七项分别给出一种不合法的格式、长度或尺寸，C 用户库应返回 \code{-1}，错误号为 22。最后一项先交一帧，再试三种地址并核对屏幕。
+
+\caseentry[整组]{oslab\_judge\_lab\_12\_group\_frame\_boundaries\_testcase}
+
+\begin{coursecase}[title={\code{graphics.frame.invalid-format}\enspace {\color{CourseGrayDark}FRAME-05}\hfill 1/6 分}]
+\textbf{格式无效。}宽、高和长度不变，只把格式改成 2。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_invalid\_format\_testcase}
+\end{coursecase}
+
+\begin{coursecase}[title={\code{graphics.frame.short-length}\enspace {\color{CourseGrayDark}FRAME-06}\hfill 1/6 分}]
+\textbf{少一个字节。}传入长度 16383。不能补齐以后接受。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_short\_length\_testcase}
+\end{coursecase}
+
+\begin{coursecase}[title={\code{graphics.frame.long-length}\enspace {\color{CourseGrayDark}FRAME-07}\hfill 1/6 分}]
+\textbf{多一个字节。}传入长度 16385。应先拒绝这个长度，不能读取多余的字节。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_long\_length\_testcase}
+\end{coursecase}
+
+\begin{coursecase}[title={\code{graphics.frame.zero-width}\enspace {\color{CourseGrayDark}FRAME-08}\hfill 1/6 分}]
+\textbf{宽度为零。}宽 0、高 1，长度 0，指针仍然有效。不能把它解释成清屏。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_zero\_width\_testcase}
+\end{coursecase}
+
+\begin{coursecase}[title={\code{graphics.frame.zero-height}\enspace {\color{CourseGrayDark}FRAME-09}\hfill 1/6 分}]
+\textbf{高度为零。}宽 1、高 0，长度 0。即使乘积正好也是零，高度仍不合法。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_zero\_height\_testcase}
+\end{coursecase}
+
+\begin{coursecase}[title={\code{graphics.frame.width-over-max}\enspace {\color{CourseGrayDark}FRAME-10}\hfill 1/6 分}]
+\textbf{比允许的宽度多一列。}宽 1281、高 1，长度 5124。字节数与尺寸完全相符，只有宽度越界。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_width\_over\_max\_testcase}
+\end{coursecase}
+
+\begin{coursecase}[title={\code{graphics.frame.height-over-max}\enspace {\color{CourseGrayDark}FRAME-11}\hfill 1/6 分}]
+\textbf{比允许的高度多一行。}宽 1、高 721，长度 2884。只有高度越界。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_height\_over\_max\_testcase}
+\end{coursecase}
+
+\begin{coursecase}[title={\code{graphics.frame.unmapped-range}\enspace {\color{CourseGrayDark}FRAME-12}\hfill 1/6 分}]
+\textbf{地址出错后原来的画面还在吗。}先成功提交 64 乘 64 的蓝色画面。再从 \code{0x3fffff0000} 提交一个像素，四字节都在保护区。从这个地址前四字节提交相邻两个像素，只有后一个落在保护区。两次都应报错 14。最后从 \code{UINT64\_MAX - 3} 提交一个像素，地址加 4 溢出，报错 75。三次调用都返回 \code{-1}，截屏仍应全蓝。
+\caseentry{oslab\_judge\_lab\_12\_case\_graphics\_frame\_unmapped\_range\_testcase}
+\end{coursecase}

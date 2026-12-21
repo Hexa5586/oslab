@@ -1,0 +1,15 @@
+[package]
+name = "oslab-teaching-hello"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+oslab_syscall = { package = "oslab-syscall", path = "../../../../user/rust/lib/syscall" }
+
+[[bin]]
+name = "hello-rust"
+path = "main.rs"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"

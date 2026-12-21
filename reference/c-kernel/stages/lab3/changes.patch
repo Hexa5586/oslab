@@ -1,0 +1,557 @@
+--- lab4-map/src/kernel.h
++++ lab3/src/kernel.h
+@@ -30,14 +30,14 @@
+ /** @brief 紧挨栈底的保护页起点。此页留空，栈越过下界访问这里时会出错。 */
+ #define USER_GUARD UINT64_C(0x3ffffdf000)
+ 
+-/** @brief trap.S 在内核栈上留出 304 字节。37 个双字共 296 字节，末尾补齐到 16 字节的倍数。 */
++/** @brief trap.S 在内核栈上留出 304 字节。系统调用的 a0、a7 分别在偏移 80、136。 */
+ struct trap_frame {
+     uint64_t x[32], /**< x[n] 在偏移 8n。x2 保存被打断的 sp，x5 保存 t0。 */
+         sstatus,    /**< +256。第 8 位 SPP 为 1 表示来自 S 态，为 0 表示来自 U 态。 */
+         sepc,       /**< +264。sret 恢复的指令地址，时钟中断返回时保持原值。 */
+         scause,     /**< +272。最高位为 1 表示中断，为 0 表示同步异常。其余位是原因码。 */
+         stval,      /**< +280。例如，缺页时可在这里找到出错地址。 */
+-        kernel_sp;  /**< +288。仅运行 S 态代码，汇编将这一格置零。 */
++        kernel_sp;  /**< +288。返回 U 态前写入 sscratch 的内核栈顶。返回 S 态时为零。 */
+ } __attribute__((aligned(16)));
+ 
+ /* 和 trap.S 中的 sd、ld 对照。只看总大小，发现不了两个字段写反了。 */
+@@ -87,24 +87,31 @@
+  */
+ void uart_write(const void *bytes, size_t length);
+ 
+-/** @brief 把 stvec 指向汇编入口。先安装入口，再允许时钟中断。 */
++/** @brief 把汇编入口写入 stvec，并清空 sscratch 表示当前使用内核栈。进入 U 态前才写入栈顶。 */
+ void trap_install(void);
+ 
+ /**
+- * @brief 读取本 hart 可见的 time 计数器，本机每毫秒走 10000 拍。
+- * @return 采样时的 64 位绝对拍数，每拍 100 纳秒。
++ * @brief 按原始陷阱帧输出特权级、原因、指令地址和附加信息，保留现场供后续处理。
++ * @param frame 尚未改作返回现场的只读陷阱帧。
+  */
+-static inline uint64_t ticks_now(void) {
+-    uint64_t n;
+-    /* rdtime 读取的是持续运行的硬件计数器，即使还没打开时钟中断也会增加。 */
+-    __asm__ volatile("rdtime %0" : "=r"(n));
+-    return n;
+-}
++void trap_report(const struct trap_frame *frame);
+ 
+ /**
+- * @brief 取得自本次启动以来分派函数已处理的时钟中断次数。
+- * @return 软件计数，从 0 起。本次练习收到第 3 次后停止预约。
++ * @brief 只接手当前同步调用从 U 态带回的陷阱。
++ * @param frame 汇编保存的现场，可改写为继续执行的用户帧或返回调用者的内核帧。
++ * @return 已处理为真。来源不符或不识别的中断返回假，留给分派函数。
+  */
+-unsigned clock_count(void);
++bool user_handle_trap(struct trap_frame *frame);
++
++/**
++ * @brief 在指定的根页表上同步运行用户代码。返回前恢复调用者的页表和寄存器。
++ * @param root 页对齐的物理根表地址，须保留内核代码、栈和静态区映射。
++ * @param entry 用户区内的起始虚拟地址，按 2 字节对齐。
++ * @param sp 初始用户栈指针，16 字节对齐，可等于 USER_HIGH。
++ * @param out 可写的结束结果。仅进入过用户态才写入，正常退出的原因为 1，出错为 2。
++ * @return 完成执行返回 0，包括用户异常。参数错误返回 -OSLAB_EINVAL，重入返回 -OSLAB_EBUSY。
++ */
++int user_execute_root(uint64_t root, uint64_t entry, uint64_t sp,
++                      struct oslab_user_result *out);
+ 
+ #endif
+--- lab4-map/src/main.c
++++ lab3/src/main.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 仍在 S 态。换一次根表，在两个空间里读同一地址，再试一次跨页写。
++ * @brief 用实验四的页表进入 U 态。每个短程序结束后都要回到内核调用处。
+  */
+ 
+ #include "kernel.h"
+@@ -63,90 +63,12 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 验证一次地址空间操作的结果。失败时将表达式原文送到串口并关机。
+- * @param expr 只求值一次，非零表示操作满足预期。
+- */
+-#define REQUIRE(expr) do { if (!(expr)) kernel_fail(#expr); } while (0)
+-
+-/** @brief 向相同的虚拟地址写入两个字母，验证每个空间只读到自己的值。
+- * @param a 已在 0x20000 映射独立可写页的空间，用来写 A。
+- * @param b 另一份有效空间，同一地址用来写 B。
+- */
+-static void compare_spaces(void *a, void *b) {
+-    struct oslab_mapping first, second;
+-    REQUIRE(oslab_space_lookup(a, 0x20000, &first) == 0);
+-    REQUIRE(oslab_space_lookup(b, 0x20000, &second) == 0);
+-    /* 两份页表的映射要落在不同的物理页，接着用实际读写检查两者互不干扰。 */
+-    REQUIRE(first.physical != second.physical);
+-    uint8_t x = 'A', y = 'B', p = 0, q = 0;
+-    REQUIRE(oslab_space_copy_out(a, 0x20000, &x, 1) == 1);
+-    REQUIRE(oslab_space_copy_out(b, 0x20000, &y, 1) == 1);
+-    REQUIRE(oslab_space_copy_in(a, &p, 0x20000, 1) == 1);
+-    REQUIRE(oslab_space_copy_in(b, &q, 0x20000, 1) == 1);
+-    oslab_printf("A 读到 %c，B 读到 %c\n", p, q);
+-    REQUIRE(p == 'A' && q == 'B');
+-}
+-
+-/** @brief 让四字节写入在第二页失败，回读第一页末尾，确认没有写入半个结果。
+- * @param a 首页面尾已经放入 AB，后一页缺失或只读的地址空间。
+- */
+-static void try_blocked_write(void *a) {
+-    uint8_t first[2];
+-    /* 从页尾前两字节开始，W、X 落在第一页，Y、Z 落在不可写的第二页。 */
+-    int64_t rc = oslab_space_copy_out(a, 0x20ffe, "WXYZ", 4);
+-    REQUIRE(rc == -14);
+-    REQUIRE(oslab_space_copy_in(a, first, 0x20ffe, 2) == 2);
+-    REQUIRE(first[0] == 'A' && first[1] == 'B');
+-    oslab_printf("跨页失败 %d，前两个字节仍是 %c%c\n", (int)rc, first[0], first[1]);
+-}
+-
+-/** @brief 在同一个跨页位置依次试缺页、只读、可写三种情况。
+- * @param a 0x20000 可写且 0x21000 尚未映射的空间，调用结束后两页都可写。
+- */
+-static void cross_page(void *a) {
+-    REQUIRE(oslab_space_copy_out(a, 0x20ffe, "AB", 2) == 2);
+-    oslab_printf("第二页缺失\n");
+-    try_blocked_write(a);
+-    REQUIRE(oslab_space_map_zeroed_range(a, 0x21000, 1, 9) == 0);
+-    oslab_printf("第二页只读\n");
+-    try_blocked_write(a);
+-    uint64_t pa;
+-
+-    /* 撤销后页归调用者。现在用可写权限把原页再交给 A。 */
+-    REQUIRE(oslab_space_unmap(a, 0x21000, &pa) == 0);
+-    REQUIRE(oslab_space_map(a, 0x21000, pa, 11) == 0);
+-    REQUIRE(oslab_space_copy_out(a, 0x20ffe, "WXYZ", 4) == 4);
+-    uint8_t bytes[4];
+-    REQUIRE(oslab_space_copy_in(a, bytes, 0x20ffe, 4) == 4);
+-    REQUIRE(memcmp(bytes, "WXYZ", 4) == 0);
+-    oslab_printf("补上可写页后读到 %c%c%c%c\n", bytes[0], bytes[1], bytes[2], bytes[3]);
+-}
+-
+-/** @brief 建立两份地址空间，分别检查切换、相同虚拟地址的隔离和跨页复制。 */
++/** @brief 在能创建用户页表后验证第一次从用户态陷入、处理并返回内核。 */
+ _Noreturn void oslab_main(void) {
+-    /* 先运行物理页和坏指针的内核侧检查。后面的两个空间用于观察地址翻译与权限。 */
++    /* 准备陷阱入口与物理页映射。用户代码发出 exit 后，内核要沿保存的调用链返回。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+-    oslab_judge_lab_4_group_physical_pages_testcase();
+-    /* 只检查内核里的复制。还不需要 sret 或用户态 read。 */
+-    oslab_judge_lab_4_case_vm_bad_pointer_testcase();
+-
+-    void *a = NULL, *b = NULL;
+-    REQUIRE(oslab_space_create(&a) == 0);
+-    REQUIRE(oslab_space_create(&b) == 0);
+-
+-    /* 换到 A 之后，内核栈、代码和串口仍应可用。 */
+-    REQUIRE(oslab_space_activate(a) == 0);
+-    oslab_printf("已切到 A");
+-    REQUIRE(oslab_space_destroy(a) == -16);
+-    REQUIRE(oslab_space_activate(NULL) == 0);
+-    oslab_printf("，回到内核根\n");
+-    REQUIRE(oslab_space_map_zeroed_range(a, 0x20000, 1, 11) == 0);
+-    REQUIRE(oslab_space_map_zeroed_range(b, 0x20000, 1, 11) == 0);
+-    compare_spaces(a, b);
+-    cross_page(a);
+-    REQUIRE(oslab_space_destroy(b) == 0);
+-    REQUIRE(oslab_space_destroy(a) == 0);
++    oslab_judge_lab_3_testcase();
+     kernel_shutdown();
+ }
+--- /dev/null
++++ lab3/src/raw_user.S
+@@ -0,0 +1,61 @@
++/** @file
++ * @brief 从一次内核调用进入用户态，退出或发生故障时回到调用处。
++ */
++    .section .text.oslab_raw_user_run,"ax",@progbits
++    .option push
++    .option norvc
++    .option norelax
++    .balign 4
++    .globl oslab_raw_user_run
++    .type oslab_raw_user_run,@function
++/** @brief 保存调用者并通过 sret 进入一段用户代码，退出或故障后从 resume 返回。
++ * a0 为目标 satp，a1 为用户入口，a2 为用户 sp，a3 为下次陷入使用的内核栈顶。
++ * a4 指向可写的内核现场。用户从清零的通用寄存器和指定的 sp 开始执行。
++ */
++oslab_raw_user_run:
++    /* a4 指向本次调用的保存区。下次陷入时，用户寄存器会存到另一张栈上。 */
++    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
++        sd x\n, (\n * 8)(a4)
++    .endr
++    .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++        sd x\n, (\n * 8)(a4)
++    .endr
++    /* 旧 sstatus、旧 satp 各占八字节，紧接在 32 个寄存器之后。换根前先关 S 态中断。 */
++    csrrci t0, sstatus, 2
++    sd t0, 256(a4)
++    csrr t0, satp
++    sd t0, 264(a4)
++
++    /* 仅在换根时清除旧翻译。即使沿用原根，刚写入的指令也要对取指可见。 */
++    beq t0, a0, .Lsame_root
++    csrw satp, a0
++    sfence.vma
++.Lsame_root:
++    fence.i
++    csrw sepc, a1
++    csrw sscratch, a3
++    /* 清 SPP 让 sret 进入 U 态，置 SPIE 让返回后恢复中断使能。 */
++    li t0, 0x100
++    csrc sstatus, t0
++    li t0, 0x20
++    csrs sstatus, t0
++
++    /* 这里只传用户栈顶。清掉调用参数里的页表、内核栈和保存区地址。 */
++    mv sp, a2
++    .irp n,1,3,4,5,6,7,8,9,10,11,12,13,14,15
++        mv x\n, zero
++    .endr
++    .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++        mv x\n, zero
++    .endr
++    sret
++
++    .globl oslab_raw_user_resume
++/** @brief 完成处理将 sepc 改到这里。sret 已回到 S 态，接下来用恢复的 ra 返回原调用者。
++ */
++oslab_raw_user_resume:
++    /* 陷阱出口已恢复内核栈和 ra，a0 带回这次运行的结果。 */
++    ret
++    .size oslab_raw_user_run, .-oslab_raw_user_run
++    .option pop
++    .section .note.GNU-stack,"",@progbits
+--- lab4-map/src/trap.S
++++ lab3/src/trap.S
+@@ -1,4 +1,6 @@
+-/* 本阶段只打断 S 态。沿用当前内核栈，不必猜用户 sp 指向哪里。 */
++/** @file
++ * @brief 保存被打断时的现场，调用分派函数，再按帧中指定的位置返回。
++ */
+     .section .text.oslab_trap,"ax",@progbits
+     .option push
+     .option norelax
+@@ -6,22 +8,42 @@
+     .balign 4
+     .globl oslab_trap_entry
+     .type oslab_trap_entry,@function
+-    /* 32 个寄存器和 5 个双字共 296 字节，补 8 字节保持调用边界 16 字节对齐。 */
++    /* 32 个寄存器加 5 个双字，再补 8 字节让栈按 16 字节对齐。 */
+     .equ FRAME_SIZE, 304
+-/** @brief 本阶段只在 S 态处理中断，直接沿用当前内核栈。
+- * 把保存现场的首地址放入 a0 交给分派函数，恢复后从 sepc 继续执行。
++/** @brief 处理器已写入陷阱原因和返回地址，还没有替我们换栈、保存通用寄存器。
++ * sscratch 为零表示从 S 态陷入，否则是为用户程序预留的内核栈顶。
++ * 分派函数通过修改帧决定下一条指令在哪里执行，最终由 sret 恢复。
+  */
+ oslab_trap_entry:
++    csrrw sp, sscratch, sp
++    beqz sp, .Lsupervisor_origin
++
++    /* 从 U 态来。sp 已经换成内核栈顶，原来的用户 sp 暂存在 sscratch。 */
+     addi sp, sp, -FRAME_SIZE
+-    /* x5 是 t0，先保存它，才能借来算出被打断时的 x2。 */
++    sd t0, 40(sp)
++    csrr t0, sscratch
++    sd t0, 16(sp)
++    csrw sscratch, zero
++    addi t0, sp, FRAME_SIZE
++    sd t0, 288(sp)
++    j .Lsave_common
++
++.Lsupervisor_origin:
++    /* 从 S 态来。先换回被打断的内核栈，sscratch 重新变成零。 */
++    csrrw sp, sscratch, sp
++    addi sp, sp, -FRAME_SIZE
+     sd t0, 40(sp)
+     addi t0, sp, FRAME_SIZE
+     sd t0, 16(sp)
++    sd zero, 288(sp)
++
++.Lsave_common:
++    /* x2 和 x5 已经保存，其余寄存器仍按编号占用第 n 格。 */
+     sd zero, 0(sp)
+-    sd zero, 288(sp)          /* 下一阶段用这一格记内核栈顶。 */
+-
+-    /* .irp 让汇编器逐个代入编号。x2、x5 在上面单独保存过。 */
+-    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17
++        sd x\n, (\n * 8)(sp)
++    .endr
++    .irp n,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+         sd x\n, (\n * 8)(sp)
+     .endr
+     /* 按帧的字段顺序保存状态、返回地址、原因和附加信息。出错时可以用 sepc 定位指令。 */
+@@ -34,19 +56,28 @@
+     csrr t0, stval
+     sd t0, 280(sp)
+ 
++    /* 用户 gp、tp 已入帧。内核使用与 boot/start.S 相同的初值。 */
++    lla gp, __global_pointer$
++    mv tp, zero
+     mv a0, sp
+     call oslab_trap_dispatch
+ 
+-    /* scause、stval 供处理时查询，返回只需要状态和执行位置。 */
++    /* 系统调用可能改过 a0、sepc，结束执行还可能把整帧换成内核现场。 */
+     ld t0, 256(sp)
+     csrw sstatus, t0
+     ld t0, 264(sp)
+     csrw sepc, t0
+-    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++    ld t0, 288(sp)
++    csrw sscratch, t0
++    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17
++        ld x\n, (\n * 8)(sp)
++    .endr
++    .irp n,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+         ld x\n, (\n * 8)(sp)
+     .endr
+     ld t0, 40(sp)
+-    ld sp, 16(sp)             /* 再早一步，就失去了这张帧的基址。 */
++    /* sp 一直是帧的基址。要等最后一个临时寄存器读完，才能把它换回目标栈。 */
++    ld sp, 16(sp)
+     sret
+     .size oslab_trap_entry, .-oslab_trap_entry
+     .option pop
+--- lab4-map/src/trap.c
++++ lab3/src/trap.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 时钟打断 S 态的代码。我们只改计数和下一次中断的时刻，sepc 留给 sret 原样用。
++ * @brief 从 trap.S 进来时，寄存器已经存在栈上。改写帧里的 a0 和 sepc，用户程序就能拿到结果、接着走。
+  */
+ 
+ #include "kernel.h"
+@@ -8,39 +8,60 @@
+ extern void oslab_trap_entry(void);
+ 
+ /**
+- * @brief 核对来自 S 态的时钟中断并更新计数，来源不符或固件设置失败就停机。
+- * @param frame 汇编保存在内核栈上的现场。这里只读，保留原 sepc。
++ * @brief 先处理同步执行的用户程序。其余陷阱只接受时钟中断，其他情况报告后停机。
++ * @param frame 汇编保存在内核栈上的现场。处理后汇编从同一份帧中取得返回位置与寄存器。
+  */
+ void oslab_trap_dispatch(struct trap_frame *frame);
+ 
+-/** @brief 每收到一次 S 态时钟中断加一。volatile 让主循环每次都重新读这个共享计数。 */
+-static volatile unsigned ticks;
+-
+-/** @brief 把 stvec 指向汇编入口。先安装入口，再允许时钟中断。 */
+-void trap_install(void) {
+-    /* 入口按 4 字节对齐，stvec 最低两位为零，时钟中断会直接进入这个地址。 */
+-    __asm__ volatile("csrw stvec, %0" ::"r"(oslab_trap_entry) : "memory");
++/**
++ * @brief 按十六进制输出完整的 RV64 寄存器值。oslab_printf 的 %x 只能接收 unsigned int。
++ * @param value 待打印的 64 位值。固定输出 16 位，保留前导零。
++ */
++static void print_csr(uint64_t value) {
++    char text[16];
++    /* 每次取最低四位填在右侧，最后按长度发送，数组无需为结尾的零留位置。 */
++    for (unsigned i = 0; i < sizeof text; i++) {
++        text[15 - i] = "0123456789abcdef"[value & 15];
++        value >>= 4;
++    }
++    uart_write(text, sizeof text);
+ }
+ 
+ /**
+- * @brief 每次都重新读取可能刚被中断更新的计数。
+- * @return 本次启动以来已处理的 S 态时钟中断次数，从 0 起计。
++ * @brief 按原始陷阱帧输出特权级、原因、指令地址和附加信息，保留现场供后续处理。
++ * @param frame 尚未改作返回现场的只读陷阱帧。
+  */
+-unsigned clock_count(void) {
+-    /* 每次调用都读 volatile 计数。主循环等待期间，只有中断处理函数会增加它。 */
+-    return ticks;
++void trap_report(const struct trap_frame *frame) {
++    /* 当前一定在 S 态处理陷阱。被打断的特权级要从帧中的 SPP 读取。 */
++    oslab_printf("[%s 态陷阱] scause=0x", frame->sstatus & 0x100 ? "S" : "U");
++    print_csr(frame->scause);
++    oslab_printf(" sepc=0x");
++    print_csr(frame->sepc);
++    oslab_printf(" stval=0x");
++    print_csr(frame->stval);
++    oslab_uart_put('\n');
++}
++
++/** @brief 把汇编入口写入 stvec，并清空 sscratch 表示当前使用内核栈。进入 U 态前才写入栈顶。 */
++void trap_install(void) {
++    /* 从内核陷入时，入口用零值识别已经可用的内核栈，无须改用用户提供的 sp。 */
++    __asm__ volatile("csrw stvec,%0\ncsrw sscratch,zero" ::"r"(oslab_trap_entry) : "memory");
+ }
+ 
+ /**
+- * @brief 核对来自 S 态的时钟中断并更新计数，来源不符或固件设置失败就停机。
+- * @param frame 汇编保存在内核栈上的现场。这里只读，保留原 sepc。
++ * @brief 先处理同步执行的用户程序。其余陷阱只接受时钟中断，其他情况报告后停机。
++ * @param frame 汇编保存在内核栈上的现场。处理后汇编从同一份帧中取得返回位置与寄存器。
+  */
+ void oslab_trap_dispatch(struct trap_frame *frame) {
+-    if (!(frame->sstatus & 0x100u) || frame->scause != ((UINT64_C(1) << 63) | 5))
+-        kernel_fail("预期在 S 态收到时钟中断");
+-    /* 前两次各在约 1 毫秒后再来一次。第 3 次将期限推到最大值，保留 sepc 原值。 */
+-    ++ticks;
+-    uint64_t next = ticks < 3 ? ticks_now() + 10000 : UINT64_MAX;
+-    if (oslab_sbi_time_set_timer(next).error)
+-        kernel_fail("TIME 设置失败");
++    /* 从这里到 user_entry.c，看看退出时为什么能回到原来的调用者。 */
++    if (user_handle_trap(frame))
++        return;
++    /* 最高位为 1 表示中断，低位的 5 表示 S 态时钟。这里先取消它，保留原 sepc。 */
++    if (frame->scause == ((UINT64_C(1) << 63) | 5)) {
++        if (oslab_sbi_time_set_timer(UINT64_MAX).error)
++            kernel_fail("清除时钟中断失败");
++        return;
++    }
++    trap_report(frame);
++    kernel_fail("无法处理这次陷阱");
+ }
+--- /dev/null
++++ lab3/src/user_entry.c
+@@ -0,0 +1,138 @@
++/** @file
++ * @brief 在指定的根页表上执行一段用户程序。用户代码退出或出错时，让最后一次 sret 回到内核的返回指令。
++ */
++
++#include "memory.h"
++
++/** @brief 内核调用者的原始现场，raw_user.S 在进入用户态之前保存。与用户陷阱帧分开存放。 */
++struct return_state {
++    uint64_t x[32], /**< 按编号保存通用寄存器。恢复 x1 和 x2 就有了原来的返回地址和栈。 */
++        sstatus,    /**< 关中断前的特权状态，返回时用它还原原有中断开关。 */
++        satp;       /**< 调用前生效的地址翻译配置，退出用户程序时恢复。 */
++};
++
++/* raw_user.S 先保存 32 个通用寄存器，再写 sstatus 和 satp。 */
++_Static_assert(offsetof(struct return_state, sstatus) == 256, "sstatus 的偏移须与汇编一致");
++_Static_assert(offsetof(struct return_state, satp) == 264, "satp 的偏移须与汇编一致");
++_Static_assert(sizeof(struct return_state) == 272, "返回现场须与汇编一致");
++
++/** @brief 一次同步执行独占的内核存储。用户程序运行期间，调用者的原栈保持不动。 */
++static struct {
++    bool active;                       /**< 从占用现场一直到写好结果为真，也用于拒绝重入。 */
++    struct return_state saved;         /**< 原调用现场。进入 U 态后只读，到本次返回为止。 */
++    _Alignas(16) uint8_t stack[16384]; /**< 独立的 16 KiB 陷阱栈，栈顶按 16 字节对齐。 */
++} execution; /**< 全机共用这一份保存区，同一时刻只容纳一次同步调用。 */
++
++/**
++ * @brief 保存内核现场，切换页表和栈，用第一次 sret 进入 U 态。
++ * @param satp 含 Sv39 模式号与物理根页号的新寄存器值。
++ * @param entry 作为 sepc 的用户入口虚拟地址。
++ * @param sp 作为 x2 的初始用户栈指针。
++ * @param kernel_sp 存入 sscratch 的内核栈顶，供 trap.S 换栈。
++ * @param context 可写的调用者现场，返回前不得覆盖。
++ * @return 返回 finish 留在 a0 的非负退出状态或负错误码。
++ */
++extern int64_t oslab_raw_user_run(uint64_t satp, uint64_t entry, uint64_t sp,
++                                  uint64_t kernel_sp, struct return_state *context);
++
++/** @brief 最后一次 sret 的目标。此时已恢复调用者的 ra、sp 和页表，ret 直接返回原调用点。 */
++extern void oslab_raw_user_resume(void);
++
++/**
++ * @brief 在指定的根页表上同步运行用户代码。返回前恢复调用者的页表和寄存器。
++ * @param root 页对齐的物理根表地址，须保留内核代码、栈和静态区映射。
++ * @param entry 用户区内的起始虚拟地址，按 2 字节对齐。
++ * @param sp 初始用户栈指针，16 字节对齐，可等于 USER_HIGH。
++ * @param out 可写的结束结果。仅进入过用户态才写入，正常退出的原因为 1，出错为 2。
++ * @return 完成执行返回 0，包括用户异常。参数错误返回 -OSLAB_EINVAL，重入返回 -OSLAB_EBUSY。
++ */
++int user_execute_root(uint64_t root, uint64_t entry, uint64_t sp,
++                      struct oslab_user_result *out) {
++    /* 先核对地址范围和对齐。入口是否真的可执行由首次取指检验，取指异常也会留下结果。 */
++    if (!out || (root & 4095) || root < 0x80200000 || root >= 0x90000000 || entry < USER_LOW ||
++        entry >= USER_HIGH || (entry & 1) || sp < USER_LOW || sp > USER_HIGH || (sp & 15))
++        return -OSLAB_EINVAL;
++    if (execution.active)
++        return -OSLAB_EBUSY;
++
++    /* 只有一份 saved 和一张陷阱栈，须等本次调用返回以后才能再借。 */
++    execution.active = true;
++    /* 模式号 8 放在最高四位。根表按 4 KiB 对齐，右移 12 位换成物理页号。 */
++    uint64_t satp = (UINT64_C(8) << 60) | (root >> 12);
++    uintptr_t top = (uintptr_t)execution.stack + sizeof execution.stack;
++    int64_t status = oslab_raw_user_run(satp, entry, sp, top, &execution.saved);
++    /* 已回到原页表。汇编的返回值描述程序结果，本函数返回的 0 表示这次执行已经完成。 */
++    *out = (struct oslab_user_result){status, status >= 0 ? 1 : 2};
++    /* 至此才可让下一次调用复用保存区和陷阱栈。 */
++    execution.active = false;
++    return 0;
++}
++
++/**
++ * @brief 借用已有空间同步执行用户程序，返回时空间仍归调用者。
++ * @param space 非空的有效内核空间句柄，调用期间不得销毁。
++ * @param entry 按 2 字节对齐的用户入口虚拟地址。
++ * @param sp 按 16 字节对齐的用户栈指针，允许取用户区上界。
++ * @param out 接收程序状态和结束原因。未进入 U 态时保持原值。
++ * @return 执行完成返回 0，参数错误或保存区忙返回负错误码。
++ */
++int32_t oslab_space_execute(void *space, uint64_t entry, uint64_t sp,
++                            struct oslab_user_result *out) {
++    if (!space)
++        return -OSLAB_EINVAL;
++    /* 外部句柄指向内核维护的 Space。取出根表物理地址后，实际切换由汇编完成。 */
++    return user_execute_root(((Space *)space)->root, entry, sp, out);
++}
++
++/**
++ * @brief 把即将恢复的帧改成内核调用者的现场。
++ * @param frame 本次调用的用户陷阱帧，trap.S 即将从中恢复寄存器。
++ * @param result 代替原 a0 的结果，汇编 ret 后由 oslab_raw_user_run 的调用者接收。
++ */
++static void finish(struct trap_frame *frame, int64_t result) {
++    /* 恢复原页表后仍能访问内核静态区和陷阱栈。先恢复全套寄存器，再单独覆盖返回值。 */
++    space_activate_satp(execution.saved.satp);
++    for (unsigned i = 0; i < 32; i++)
++        frame->x[i] = execution.saved.x[i];
++    frame->x[10] = (uint64_t)result;
++    /* SPP 置 1，返回 S 态。把原来的 SIE 放进 SPIE，等 sret 恢复。 */
++    frame->sstatus = (execution.saved.sstatus & ~UINT64_C(0x122)) | 0x100 |
++                     ((execution.saved.sstatus & 2) << 4);
++    /* 令 sret 先跳到汇编中的 ret，随后由恢复的 ra 指回原函数。回到内核后 sscratch 应为零。 */
++    frame->sepc = (uintptr_t)oslab_raw_user_resume;
++    frame->kernel_sp = 0;
++}
++
++/**
++ * @brief 只接手当前同步调用从 U 态带回的陷阱。
++ * @param frame 汇编保存的现场，可改写为继续执行的用户帧或返回调用者的内核帧。
++ * @return 已处理为真。来源不符或不识别的中断返回假，留给分派函数。
++ */
++bool user_handle_trap(struct trap_frame *frame) {
++    if (!execution.active || (frame->sstatus & 0x100))
++        return false;
++    /* 原因码 8 对应 U 态 ecall。a7 选择调用，a0 在 exit 时给出状态。 */
++    if (frame->scause == 8) {
++        if (frame->x[17] == OSLAB_SYS_EXIT) {
++            uint64_t code = frame->x[10];
++            /* 保留整个非负的 32 位有符号状态。超出范围时用 -EINVAL 结束这次执行。 */
++            finish(frame, code <= INT32_MAX ? (int64_t)code : -OSLAB_EINVAL);
++        } else {
++            /* 同步执行只提供 exit。其他调用把错误交给用户处理，程序仍可继续。 */
++            frame->x[10] = (uint64_t)-OSLAB_ENOSYS;
++            /* ecall 占 4 字节，返回时要跳过它。 */
++            frame->sepc += 4;
++        }
++    } else if (frame->scause == ((UINT64_C(1) << 63) | 5)) {
++        /* 时钟中断可以打断任意指令。处理完仍从原来的 sepc 继续。 */
++        if (oslab_sbi_time_set_timer(UINT64_MAX).error)
++            kernel_fail("取消用户程序的时钟失败");
++    } else if (!(frame->scause >> 63)) {
++        /* 同步异常若照原 sepc 返回，可能立刻重复触发。先记录原始现场，再终止这次执行。 */
++        trap_report(frame);
++        finish(frame, -OSLAB_EFAULT);
++    } else {
++        return false;
++    }
++    return true;
++}

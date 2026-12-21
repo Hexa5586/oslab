@@ -1,0 +1,721 @@
+--- /dev/null
++++ lab5/src/elf.c
+@@ -0,0 +1,241 @@
++/** @file
++ * @brief 用同一张段表做两件事。parse 核对文件并填表，load_segment 按表中的范围逐页装入。
++ *
++ * 例如文件提供 5000 字节，段在内存中占 6000 字节，从页首开始要映射两张页。
++ * 第一页从文件复制 4096 字节，第二页只复制 904 字节，其余字节都为零。
++ * 判断入口时只算前 5000 字节，判断与下一段是否重叠则要算满两张页。
++ */
++#include "task.h"
++
++/** @brief 课程接受的 ELF64 头部尺寸和程序头表容量。 */
++enum {
++    ELF_HEADER = 64,     /**< 文件头字节数，读其中任意字段前先检查文件长度。 */
++    PROGRAM_HEADER = 56, /**< 每一项程序头的字节数，也是遍历时的步长。 */
++    MAX_HEADERS = 16     /**< 程序头总数上限，包含不需要装载的描述项。 */
++};
++
++/** @brief 允许出现的程序头类型。其余类型在解析时一律拒绝。 */
++enum {
++    PT_NULL = 0,              /**< 空表项，直接略过。 */
++    PT_LOAD = 1,              /**< 指定要复制的文件字节及其目标内存范围。 */
++    PT_PHDR = 6,              /**< 描述程序头表本身，无须专门建立映射。 */
++    PT_GNU_STACK = 0x6474e551 /**< 栈属性提示，本内核按课程约定单独建立读写栈。 */
++};
++
++/** @brief 允许的 PT_LOAD 权限，沿用 ELF 的位号，装入时再转换。 */
++enum {
++    ELF_R = 4,  /**< 只读数据。 */
++    ELF_RX = 5, /**< 可读、可执行。入口必须指向此类段中由文件提供的字节。 */
++    ELF_RW = 6  /**< 可读、可写的数据，不允许取指。 */
++};
++
++/** @brief 一项可装载段的记录。文件区间和内存区间可以不等长。超出文件数据的部分补零。 */
++struct segment {
++    uint64_t offset,   /**< 待复制数据相对文件开头的字节偏移。 */
++        filesz;        /**< 文件实际提供的字节数。纯 BSS 段可以为零。 */
++    uint64_t va,       /**< 页对齐的用户虚拟起点。 */
++        page_end;      /**< 内存末端向上取整后的虚拟页首，不包含这一页。 */
++    uint32_t flags;    /**< 程序头中的 ELF 权限，取 ELF_R、ELF_RX 或 ELF_RW。 */
++};
++
++/** @brief 暂存解析结果，所有段都通过验证后才据此分配用户页。 */
++struct image {
++    uint64_t entry;  /**< 第一条用户指令的虚拟地址，至少按两字节对齐。 */
++    size_t count;    /**< 已收录的 PT_LOAD 数量，只有 loads 的前 count 项有效。 */
++    struct segment loads[MAX_HEADERS];  /**< 按虚拟起点递增，页范围互不重叠。 */
++};
++
++/**
++ * @brief 按小端序读一个 16 位字段，无需起点对齐。
++ * @param p 已确认至少有两个可读字节的指针。
++ * @return 低地址字节作低八位，后一字节作高八位，合成无符号值。
++ */
++static uint16_t u16(const uint8_t *p) {
++    /* 低地址放低八位。先扩成 16 位再移动高字节，起点不必按半字对齐。 */
++    return p[0] | (uint16_t)p[1] << 8;
++}
++
++/**
++ * @brief 组合两个小端半字，避免未对齐的整字读取。
++ * @param p 已确认至少有四个可读字节的指针。
++ * @return 把高半字扩为 32 位后左移，再合入低半字得到的字段值。
++ */
++static uint32_t u32(const uint8_t *p) {
++    /* 前两字节组成低半部，后两字节先扩到 32 位再左移，避免移位丢失高位。 */
++    return u16(p) | (uint32_t)u16(p + 2) << 16;
++}
++
++/**
++ * @brief 从两个小端 32 位值拼出地址或长度。
++ * @param p 已确认至少有八个可读字节的指针。
++ * @return 合并后的 64 位无符号值。先扩宽再移位以免丢掉高 32 位。
++ */
++static uint64_t u64(const uint8_t *p) {
++    /* 先扩到 64 位再移 32 位，偏移超过 4 GiB 时高半部也能保留下来。 */
++    return u32(p) | (uint64_t)u32(p + 4) << 32;
++}
++
++/**
++ * @brief 检查用无符号加法计算区间末端时有没有回绕。
++ * @param a 文件偏移或虚拟地址。
++ * @param b 要加上的字节数。
++ * @param out 存放运算结果，只有返回 true 时才能当作区间末端用。
++ * @return 和不小于原起点时返回 true，否则加法已溢出。
++ */
++static bool add_ok(uint64_t a, uint64_t b, uint64_t *out) {
++    /* 无符号加法按模回绕。和比第一个加数还小时，调用者不能拿这个结果当作区间末端。 */
++    *out = a + b;
++    return *out >= a;
++}
++
++/**
++ * @brief 从一项 PT_LOAD 提取数据位置并核对整个映射范围。
++ * @param p 已确认完整可读的 56 字节程序头。
++ * @param size 整个 ELF 文件的字节数，用于限制文件内的源区间。
++ * @param s 可写的段记录，只在成功后使用。
++ * @return 文件和内存范围、对齐、权限及设备避让条件均满足时返回 true。
++ */
++static bool read_segment(const uint8_t *p, size_t size, struct segment *s) {
++    /* 对照 ELF64 程序头的字节偏移。用户地址由 p_vaddr 决定，物理页由内核另行分配。 */
++    s->flags = u32(p + 4);
++    s->offset = u64(p + 8);
++    s->va = u64(p + 16);
++    s->filesz = u64(p + 32);
++    uint64_t memsz = u64(p + 40), align = u64(p + 48);
++
++    /* 文件可以不提供数据，例如整个段都是 BSS。内存里的段不能是空的。 */
++    uint64_t file_end, end;
++    if (s->filesz > memsz || memsz == 0 || !add_ok(s->offset, s->filesz, &file_end) ||
++        file_end > size || !add_ok(s->va, memsz, &end))
++        return false;
++    if (s->va < USER_LOW || end > USER_GUARD || s->va % PAGE_BYTES)
++        return false;
++    /* p_align 为 0 或 1 时没有额外限制。更大时必须是二的幂，文件偏移和虚拟地址要同余。 */
++    if (align > 1 && ((align & (align - 1)) || s->va % align != s->offset % align))
++        return false;
++    /* 只接受只读、读执行和读写三种组合，避免同一页既可写又可执行。 */
++    if (s->flags != ELF_R && s->flags != ELF_RX && s->flags != ELF_RW)
++        return false;
++
++    /* 上面已经检查过栈下的保护页。向上取整后还要避开两张 S 态设备页。 */
++    s->page_end = (end + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
++    if ((s->va <= OSLAB_RTC_BASE && OSLAB_RTC_BASE < s->page_end) ||
++        (s->va <= OSLAB_UART0_BASE && OSLAB_UART0_BASE < s->page_end))
++        return false;
++    return true;
++}
++
++/**
++ * @brief 检查课程支持的 ELF64 文件并建立段表，此时尚不分配用户页。
++ * @param file 调用期间保持可读的 ELF 字节区。
++ * @param size 文件字节数。
++ * @param image 存放入口和可装入段，失败时其中的中间结果不可用。
++ * @return 文件头、所有程序头和入口均通过检查时返回 true。
++ */
++static bool parse(const uint8_t *file, size_t size, struct image *image) {
++    /** @brief 前四字节标识 ELF，随后三个 1 字节字段依次表示 64 位、小端序、版本 1。 */
++    static const uint8_t magic[] = {0x7f, 'E', 'L', 'F', 2, 1, 1};
++    if (!file || size < ELF_HEADER || memcmp(file, magic, sizeof magic) != 0)
++        return false;
++
++    /* ET_EXEC、RISC-V、版本 1。对照规范中的文件头，核对两种表项的字节数。 */
++    if (u16(file + 16) != 2 || u16(file + 18) != 243 || u32(file + 20) != 1 ||
++        u16(file + 52) != ELF_HEADER || u16(file + 54) != PROGRAM_HEADER)
++        return false;
++    image->entry = u64(file + 24);
++    image->count = 0;
++    uint64_t phoff = u64(file + 32), phnum = u16(file + 56), phend;
++    /* 先限制项数，确保表长乘法安全，再验证加法和文件上界。之后才能逐项取指针。 */
++    if (!phnum || phnum > MAX_HEADERS || phoff < ELF_HEADER ||
++        !add_ok(phoff, phnum * PROGRAM_HEADER, &phend) || phend > size)
++        return false;
++
++    bool entry_in_code = false;
++    for (size_t i = 0; i < phnum; ++i) {
++        const uint8_t *p = file + phoff + i * PROGRAM_HEADER;
++        uint32_t type = u32(p);
++        /* 跳过不需要装入内存的描述项，其余项必须是本内核能处理的 PT_LOAD。 */
++        if (type == PT_NULL || type == PT_PHDR || type == PT_GNU_STACK)
++            continue;
++        struct segment *s = &image->loads[image->count];
++        if (type != PT_LOAD || !read_segment(p, size, s))
++            return false;
++
++        /* 各段非空，按地址递增。只需跟前一个段比较，两段不能共用一张页。 */
++        if (image->count && image->loads[image->count - 1].page_end > s->va)
++            return false;
++        ++image->count;
++
++        /* 指令必须来自文件。补零区虽然也在 RX 页上，却不能当作入口。 */
++        if (s->flags == ELF_RX && image->entry >= s->va && image->entry - s->va < s->filesz)
++            entry_in_code = true;
++    }
++    /* 支持压缩指令时入口只需按两字节对齐。没有可执行段也无法通过此检查。 */
++    return entry_in_code && image->entry % 2 == 0;
++}
++
++/**
++ * @brief 每次给新段增加一页，文件数据用完后靠零页补齐剩余空间。
++ * @param space 尚未交给任务的新空间。
++ * @param file 与 parse 检查时一致的文件内容。
++ * @param s 从该文件取得的有效段记录。
++ * @return 成功返回 0。分配或映射失败立即返回负值，先前装好的页由上层随空间回收。
++ */
++static int load_segment(Space *space, const uint8_t *file, const struct segment *s) {
++    /* ELF 的 R、X 位与接口位号不同。已验证的三种权限均可读，按需再加 X 或 W。 */
++    uint64_t flags = OSLAB_MEM_USER | OSLAB_MEM_READ;
++    if (s->flags == ELF_RX)
++        flags |= OSLAB_MEM_EXEC;
++    if (s->flags == ELF_RW)
++        flags |= OSLAB_MEM_WRITE;
++
++    for (uint64_t va = s->va; va < s->page_end; va += PAGE_BYTES) {
++        /* within 是段内偏移。检查剩余文件长度再做减法，避免进入 BSS 后无符号下溢。 */
++        size_t within = va - s->va;
++        size_t n = within < s->filesz ? s->filesz - within : 0;
++        if (n > PAGE_BYTES)
++            n = PAGE_BYTES;
++        /* 纯零页不构造文件指针。尾页只有前 n 字节来自文件，剩下的由零页保证。 */
++        const void *source = n ? file + s->offset + within : NULL;
++        int rc = space_new_page(space, va, flags, source, n);
++        if (rc)
++            return rc;
++    }
++    return 0;
++}
++
++/**
++ * @brief 按已验证的段表装入程序，建立没有参数的用户栈。
++ * @param file 调用期间稳定可读的 ELF 内容。
++ * @param size 文件字节数。
++ * @param out 成功后接收空间、入口和初始栈指针，接手空间的回收责任。
++ * @return 成功返回 0。文件不合法返回 -OSLAB_ENOEXEC，其余错误来自内存操作。
++ */
++int elf_load(const uint8_t *file, size_t size, struct loaded_program *out) {
++    struct image image;
++    if (!parse(file, size, &image))
++        return -OSLAB_ENOEXEC;
++
++    /** @brief 零栈上的入口指针。argc、argv[0]、envp[0] 各占八字节，再留八字节保证 16 字节对齐。 */
++    const uint64_t sp = USER_STACK_TOP - 32;
++
++    Space *space;
++    int rc = space_new(true, &space);
++    if (rc)
++        return rc;
++    for (size_t i = 0; i < image.count && !rc; ++i)
++        rc = load_segment(space, file, &image.loads[i]);
++    /* 每一步只在上一步成功时开始。栈只给读写权限，栈下保护页不映射。 */
++    if (!rc)
++        rc = oslab_space_map_zeroed_range(space, USER_STACK_LOW, OSLAB_USER_STACK_SIZE / PAGE_BYTES,
++                                          OSLAB_MEM_USER | OSLAB_MEM_READ | OSLAB_MEM_WRITE);
++
++    /* 失败时私有页表记着已经接好的每一页。任务还没得到指向它的句柄。 */
++    if (rc) {
++        if (space_destroy(space))
++            kernel_fail("无法回收装到一半的程序");
++        return rc;
++    }
++    *out = (struct loaded_program){space, image.entry, sp};
++    return 0;
++}
+--- lab4/src/kernel.h
++++ lab5/src/kernel.h
+@@ -8,6 +8,7 @@
+ 
+ #include <oslab/framework.h>
+ #include <oslab/memory.h>
++#include <oslab/core-services.h>
+ #include <oslab/judge.h>
+ #include <stddef.h>
+ #include <stdint.h>
+--- lab4/src/main.c
++++ lab5/src/main.c
+@@ -1,9 +1,10 @@
+ /** @file
+- * @brief 先数清普通页，再把它们用于用户数据和页表。
++ * @brief 从文件装入两个程序。hello 正常结束，cat 缺少文件名。
+  */
+ 
+ #include "kernel.h"
+ #include <pages-c.h>
++#include <kernel-c.h>
+ 
+ /** @brief 按内存顺序把一段字节送到串口。
+  * @param bytes 至少有 length 字节可读的缓冲区，遇到零字节仍继续。
+@@ -63,14 +64,14 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 检查物理页和 Sv39 的内核操作。依赖输入等待的用户程序留到 lab4-abi。 */
++/** @brief 验证 ELF 装载和单任务退出。先试 hello，再让没有文件名的 cat 打印用法。 */
+ _Noreturn void oslab_main(void) {
+-    /* 这次只调用两组内核检查，尚未接入阻塞输入，报告里的用户态记录要到后续阶段才有。 */
++    /* 装载器需要空闲物理页，用户程序打印和退出都要经过陷阱入口。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+-    oslab_judge_lab_4_group_physical_pages_testcase();
+-    oslab_judge_lab_4_group_sv39_testcase();
+-    oslab_printf("[实验四] 已调用物理页组和 Sv39 组。实验七做完后，换到 lab4-abi 补验输入。\n");
++    if (teaching_run("hello") || teaching_run("cat"))
++        kernel_fail("检查 ELF 的载入过程、write 和 exit");
++    oslab_judge_lab_5_testcase();
+     kernel_shutdown();
+ }
+--- lab4/src/memory.c
++++ lab5/src/memory.c
+@@ -447,10 +447,11 @@
+ 
+ /**
+  * @brief 构造私有根，接好 S 态仍要访问的设备与内核映射。
++ * @param task_owned 为 true 时把销毁权留给管理该程序的任务。
+  * @param out 成功时接收新空间指针，调用者之后负责安排销毁。
+  * @return 成功返回 0。输出为空返回 -22，内存不足返回 -12，建表失败清理已建部分并返回原错误。
+  */
+-int space_new(Space **out) {
++int space_new(bool task_owned, Space **out) {
+     if (out == NULL)
+         return -22;
+     Space *space = oslab_heap_alloc(sizeof(*space), 0);
+@@ -458,6 +459,7 @@
+         return -12;
+     /* 先把描述对象清零，再单独申请按页对齐的根。物理页分配器已经清空所有表项。 */
+     memset(space, 0, sizeof(*space));
++    space->task_owned = task_owned;
+     int rc = physical_alloc(PAGE_TABLE, &space->root);
+     if (rc != 0) {
+         oslab_heap_free(space);
+@@ -561,7 +563,7 @@
+     if (out == NULL)
+         return -22;
+     Space *space;
+-    int rc = space_new(&space);
++    int rc = space_new(false, &space);
+     /* 用局部变量接住新指针，只有完整构造成功才交给外部。 */
+     if (rc == 0)
+         *out = space;
+@@ -571,12 +573,12 @@
+ /**
+  * @brief 检查调用者能否销毁句柄对应的空间。
+  * @param handle 有效空间句柄，成功后不能继续使用。
+- * @return 成功返回 0。空句柄返回 -22，活动根返回 -16。
++ * @return 成功返回 0。空句柄返回 -22，借自任务的句柄返回 -1，活动根返回 -16。
+  */
+ int32_t oslab_space_destroy(void *handle) {
+     Space *space = handle;
+-    /* 只有传入有效的描述对象，才能检查根是否仍在使用并回收它。 */
+-    return space == NULL ? -22 : space_destroy(space);
++    /* 借用句柄可以操作空间，销毁权仍由持有者保留。 */
++    return space == NULL ? -22 : space->task_owned ? -1 : space_destroy(space);
+ }
+ 
+ /**
+--- lab4/src/memory.h
++++ lab5/src/memory.h
+@@ -10,9 +10,10 @@
+ /** @brief 专供页表使用的页。读写表项之前核对此编号，防止把用户数据当成下级表。 */
+ #define PAGE_TABLE 2u
+ 
+-/** @brief 这个阶段只需用私有根页首标识地址空间，根页保留到空间销毁时。 */
++/** @brief 保存在内核堆上的地址空间描述对象。根页标识这棵树以及归它管理的数据页。 */
+ typedef struct space {
+     uint64_t root;  /**< 根页表的物理页首地址。每个空间独占一张。 */
++    bool task_owned;  /**< 装入程序时创建的空间只能由任务回收。 */
+ } Space;  /**< 内核通过此类型访问句柄背后的地址空间。 */
+ 
+ /**
+@@ -67,12 +68,15 @@
+  */
+ int physical_transfer(uint64_t pa, uint32_t before, uint32_t after);
+ 
++/* memory.c 负责页表的建立、查询和回收。 */
++
+ /**
+- * @brief 建立带有内核和设备映射的新空间，根仍未激活。
+- * @param out 成功时接收新对象，用完后由调用者切走根再回收。
++ * @brief 建立带有内核和设备映射的新空间。
++ * @param task_owned 为 true 时外部句柄只能借用，不能通过公开接口销毁。
++ * @param out 成功时接收新对象，之后用 space_destroy 回收。
+  * @return 成功返回 0。失败返回负错误码，保留原输出。
+  */
+-int space_new(Space **out);
++int space_new(bool task_owned, Space **out);
+ 
+ /**
+  * @brief 释放私有数据页、页表和描述对象，保留共享映射。
+--- lab4/src/raw_user.S
++++ lab5/src/raw_user.S
+@@ -10,7 +10,7 @@
+     .type oslab_raw_user_run,@function
+ /** @brief 保存调用者并通过 sret 进入一段用户代码，退出或故障后从 resume 返回。
+  * a0 为目标 satp，a1 为用户入口，a2 为用户 sp，a3 为下次陷入使用的内核栈顶。
+- * a4 指向可写的内核现场。用户从清零的通用寄存器和指定的 sp 开始执行。
++ * a4 指向可写的内核现场。a5 指向用户栈上的 argv，转交给用户 a1。
+  */
+ oslab_raw_user_run:
+     /* a4 指向本次调用的保存区。下次陷入时，用户寄存器会存到另一张栈上。 */
+@@ -40,9 +40,10 @@
+     li t0, 0x20
+     csrs sstatus, t0
+ 
+-    /* 这里只传用户栈顶。清掉调用参数里的页表、内核栈和保存区地址。 */
++    /* ELF 任务的 argc 为 0，argv 由 S 态调用者传入 a5。清掉其余内核地址。 */
+     mv sp, a2
+-    .irp n,1,3,4,5,6,7,8,9,10,11,12,13,14,15
++    mv a1, a5
++    .irp n,1,3,4,5,6,7,8,9,10,12,13,14,15
+         mv x\n, zero
+     .endr
+     .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+--- /dev/null
++++ lab5/src/task.c
+@@ -0,0 +1,161 @@
++/** @file
++ * @brief 先让一个无参数程序跑到结束。程序退出时留下结果，等 join 来取走并回收。
++ */
++
++#include "task.h"
++
++/** @brief 本阶段只有一个任务槽。创建时占用，退出只留下结果，等 join 收走后才空闲。 */
++static struct {
++    bool present,                    /**< 已成功创建且尚未回收，即使退出也暂时为真。 */
++        running,                     /**< 处理器正在执行此程序或处理它的陷阱。 */
++        exited;                      /**< 退出结果已经有效，不能再次运行。 */
++    uint64_t id;                     /**< 本次占用分配的任务号，供 join 识别旧号码。 */
++    struct loaded_program program;   /**< 任务私有地址空间和第一次进入 U 态所需的参数。 */
++    struct oslab_user_result result; /**< 执行结束后留给 join 的状态和原因。 */
++} task; /**< 唯一的任务记录。内核启动时各字段为零，表示空槽。 */
++
++/** @brief 下次创建成功要发的任务号。只使用有符号 64 位数的正值范围，保留负数给错误码。 */
++static uint64_t next_id = 1;
++
++/**
++ * @brief 为当前任务的系统调用借用地址空间。
++ * @return 任务正在运行时返回其空间，否则返回 NULL。借用者不得销毁它。
++ */
++Space *task_current_space(void) {
++    /* 只有同步执行期间，write 才能用这个地址空间解释用户指针。 */
++    return task.running ? task.program.space : NULL;
++}
++
++/**
++ * @brief 创建一个无参数任务，退出后保留结果供 join 等待。
++ * @param elf 调用期间可读的内核 ELF 缓冲区。
++ * @param bytes 文件的实际字节数，不能超过 INT64_MAX。
++ * @param out 接收任务号的独立可写位置。非空时失败写 0。
++ * @return 成功返回 0。参数无效、槽满、编号耗尽或装载失败返回负错误码。
++ */
++int32_t oslab_task_create(const uint8_t *elf, uint64_t bytes, uint64_t *out) {
++    if (!out)
++        return -OSLAB_EINVAL;
++    /* 先消除调用者可能留下的旧任务号。 */
++    *out = 0;
++    if (!elf || bytes > INT64_MAX)
++        return -OSLAB_EINVAL;
++    if (task.present)
++        return -OSLAB_EAGAIN;
++    if (next_id > INT64_MAX)
++        return -OSLAB_EOVERFLOW;
++    /* 先在局部变量里接收装载结果。失败时不占用任务槽，也不消耗任务号。 */
++    struct loaded_program program;
++    int rc = elf_load(elf, bytes, &program);
++    if (rc)
++        return rc;
++    task.present = true;
++    task.running = task.exited = false;
++    task.id = next_id++;
++    task.program = program;
++    *out = task.id;
++    return 0;
++}
++
++/**
++ * @brief 借用指定任务的地址空间。可在退出后、回收前查看，借用者不得销毁它。
++ * @param id 创建成功时得到的任务号。
++ * @param out 成功才写入空间句柄，任务一旦回收此句柄立即失效。
++ * @return 成功返回 0，空输出指针返回 -OSLAB_EINVAL，未找到返回 -OSLAB_ENOENT。
++ */
++int32_t oslab_task_address_space(uint64_t id, void **out) {
++    if (!out)
++        return -OSLAB_EINVAL;
++    if (!task.present || task.id != id)
++        return -OSLAB_ENOENT;
++    /* 核对过编号才能出借，避免旧任务号拿到新程序的空间。 */
++    *out = task.program.space;
++    return 0;
++}
++
++/**
++ * @brief 执行唯一的任务到结束，退出后仍需 join 回收。
++ * @return 正常取得终态返回 0。槽为空、正在运行或已退出返回 -OSLAB_EBUSY，进入用户态失败则传回相应错误。
++ */
++int32_t oslab_task_run(void) {
++    if (!task.present || task.running || task.exited)
++        return -OSLAB_EBUSY;
++    /* 进入用户态之前先标记正在运行，write 才能根据这个标志借到用户页表。 */
++    task.running = true;
++    int rc = user_execute_task_root(task.program.space->root, task.program.entry,
++                                    task.program.sp, &task.result);
++    /* 汇编已返回原栈。只有真正执行过用户程序，result 才有可交给 join 的值。 */
++    task.running = false;
++    if (!rc)
++        task.exited = true;
++    return rc;
++}
++
++/**
++ * @brief 等待并回收指定任务。即使尚未运行，join 也会启动程序。
++ * @param task_id 创建任务时返回的非零编号。
++ * @param out_status 成功时写入退出码或 128 加异常码低八位。
++ * @param out_reason 成功时写入 1 表示正常退出，2 表示用户异常。两个输出须独立可写。
++ * @return 成功返回 0，参数、任务号或运行状态有误返回负错误码，保留两个输出。
++ */
++int32_t oslab_task_join(uint64_t task_id, int32_t *out_status, uint32_t *out_reason) {
++    if (!out_status || !out_reason)
++        return -OSLAB_EINVAL;
++    if (!task.present || task.id != task_id)
++        return -OSLAB_ENOENT;
++    /* 只有尚无终态时才需要运行，已经退出的任务可以直接回收。 */
++    if (!task.exited) {
++        int rc = oslab_task_run();
++        if (rc)
++            return rc;
++    }
++    /* 现在已回到调用者的页表和栈。先归还用户页，确保回收成功才交付结果。 */
++    task.program.space->task_owned = false;
++    int rc = space_destroy(task.program.space);
++    if (rc)
++        return rc;
++    *out_status = (int32_t)task.result.status;
++    *out_reason = (uint32_t)task.result.reason;
++    memset(&task, 0, sizeof task);
++    return 0;
++}
++
++/**
++ * @brief 检查完整源区间后分批向串口发送，避免后一页不可读却已经发出前一页。
++ * @param fd 标准输出 1 或标准错误 2。
++ * @param address 源缓冲区的用户虚拟地址。
++ * @param count 要发送的字节数，0 表示不发送。
++ * @return 成功返回字节数，描述符或地址无效返回负错误码。
++ */
++static int64_t write_output(uint64_t fd, uint64_t address, size_t count) {
++    if (fd != 1 && fd != 2)
++        return -OSLAB_EBADF;
++    Space *space = task_current_space();
++    int rc = user_validate(space, address, count, false);
++    if (rc)
++        return rc;
++    /* 用固定小数组中转，用户请求再长也不扩大内核栈占用。 */
++    uint8_t bytes[128];
++    for (size_t done = 0; done < count;) {
++        size_t n = count - done;
++        if (n > sizeof(bytes))
++            n = sizeof(bytes);
++        if (user_copy_in(space, bytes, address + done, n))
++            kernel_fail("已验证的输出映射变化");
++        uart_write(bytes, n);
++        done += n;
++    }
++    return (int64_t)count;
++}
++
++/**
++ * @brief 从同步执行的 ELF 程序接收非 exit 调用。
++ * @param frame a7 保存调用号，a0 到 a2 分别给出文件描述符、用户地址和字节数。
++ * @return write 返回实际字节数或负错误码，其他调用返回 -OSLAB_ENOSYS。
++ */
++int64_t user_syscall(struct trap_frame *frame) {
++    /* a7 选择调用。exit 已在用户态返回路径中处理，这里只认 write。 */
++    if (frame->x[17] == OSLAB_SYS_WRITE)
++        return write_output(frame->x[10], frame->x[11], frame->x[12]);
++    return -OSLAB_ENOSYS;
++}
+--- /dev/null
++++ lab5/src/task.h
+@@ -0,0 +1,50 @@
++/** @file
++ * @brief 任务从 ELF 得到自己的地址空间、第一条指令和用户栈。
++ */
++
++#ifndef REFERENCE_TASK_H
++/** @brief 防止同一编译单元经不同头文件重复定义任务结构。 */
++#define REFERENCE_TASK_H
++
++#include "memory.h"
++
++/** @brief ELF 装载成功后交给任务的资源和初始用户寄存器值。由回收任务的一方释放地址空间。 */
++struct loaded_program {
++    Space *space;   /**< 拥有用户映射的私有地址空间，不能在程序运行中销毁。 */
++    uint64_t entry, /**< 第一条用户指令的虚拟地址，指向 ELF 中可执行的文件内容。 */
++        sp;         /**< 初始用户栈指针，按 16 字节对齐，指向 argc。 */
++};
++
++/**
++ * @brief 检查 ELF，创建私有映射并写好用户栈。中途失败会收回已分配的页。
++ * @param elf 调用期间可读的内核文件缓冲区。
++ * @param bytes 文件的实际字节数。
++ * @param out 成功后接收程序和地址空间，失败时保持原值。
++ * @return 成功返回 0，格式、参数或内存操作出错返回负错误码。
++ */
++int elf_load(const uint8_t *elf, size_t bytes, struct loaded_program *out);
++
++/**
++ * @brief 为当前任务的系统调用借用地址空间。
++ * @return 任务正在运行时返回其空间，否则返回 NULL。借用者不得销毁它。
++ */
++Space *task_current_space(void);
++
++/**
++ * @brief 为正在运行的 ELF 程序处理 exit 以外的调用。
++ * @param frame 用户陷阱帧，a7 为调用号，a0 至 a2 为 write 的参数。
++ * @return 成功返回写出的字节数，失败返回负错误码，未知调用返回 -OSLAB_ENOSYS。
++ */
++int64_t user_syscall(struct trap_frame *frame);
++
++/**
++ * @brief 借用同步入口执行无参数 ELF，按任务约定整理退出状态。
++ * @param root 任务私有根页表的物理地址，运行期间保持有效。
++ * @param entry 已装载的用户入口虚拟地址。
++ * @param sp 指向 argc 的用户栈地址，sp + 8 处是空的 argv 表。
++ * @param out 成功时写入低八位退出码或 128 加异常码低八位，并写入原因。
++ * @return 执行完成返回 0。保存区占用或参数错误时返回负错误码，保留原结果。
++ */
++int user_execute_task_root(uint64_t root, uint64_t entry, uint64_t sp,
++                           struct oslab_user_result *out);
++#endif
+--- lab4/src/trap.c
++++ lab5/src/trap.c
+@@ -53,7 +53,7 @@
+  * @param frame 汇编保存在内核栈上的现场。处理后汇编从同一份帧中取得返回位置与寄存器。
+  */
+ void oslab_trap_dispatch(struct trap_frame *frame) {
+-    /* 执行短程序的陷阱先交给 user_entry.c。 */
++    /* 先让 user_entry.c 检查这是不是由 oslab_space_execute 进入的程序。 */
+     if (user_handle_trap(frame))
+         return;
+     /* 最高位为 1 表示中断，低位的 5 表示 S 态时钟。这里先取消它，保留原 sepc。 */
+--- lab4/src/user_entry.c
++++ lab5/src/user_entry.c
+@@ -2,7 +2,7 @@
+  * @brief 在指定的根页表上执行一段用户程序。用户代码退出或出错时，让最后一次 sret 回到内核的返回指令。
+  */
+ 
+-#include "memory.h"
++#include "task.h"
+ 
+ /** @brief 内核调用者的原始现场，raw_user.S 在进入用户态之前保存。与用户陷阱帧分开存放。 */
+ struct return_state {
+@@ -19,6 +19,8 @@
+ /** @brief 一次同步执行独占的内核存储。用户程序运行期间，调用者的原栈保持不动。 */
+ static struct {
+     bool active;                       /**< 从占用现场一直到写好结果为真，也用于拒绝重入。 */
++    bool task_mode;                    /**< 区分无参数 ELF 任务与内核直接执行的短程序。 */
++    uint64_t terminal_cause;           /**< 同步异常时保存原始 scause，任务模式用它换算退出状态。 */
+     struct return_state saved;         /**< 原调用现场。进入 U 态后只读，到本次返回为止。 */
+     _Alignas(16) uint8_t stack[16384]; /**< 独立的 16 KiB 陷阱栈，栈顶按 16 字节对齐。 */
+ } execution; /**< 全机共用这一份保存区，同一时刻只容纳一次同步调用。 */
+@@ -30,10 +32,12 @@
+  * @param sp 作为 x2 的初始用户栈指针。
+  * @param kernel_sp 存入 sscratch 的内核栈顶，供 trap.S 换栈。
+  * @param context 可写的调用者现场，返回前不得覆盖。
++ * @param argv 无参数 ELF 传 sp + 8，短程序传 0，汇编把它放入 a1。
+  * @return 返回 finish 留在 a0 的非负退出状态或负错误码。
+  */
+ extern int64_t oslab_raw_user_run(uint64_t satp, uint64_t entry, uint64_t sp,
+-                                  uint64_t kernel_sp, struct return_state *context);
++                                  uint64_t kernel_sp, struct return_state *context,
++                                  uint64_t argv);
+ 
+ /** @brief 最后一次 sret 的目标。此时已恢复调用者的 ra、sp 和页表，ret 直接返回原调用点。 */
+ extern void oslab_raw_user_resume(void);
+@@ -57,10 +61,13 @@
+ 
+     /* 只有一份 saved 和一张陷阱栈，须等本次调用返回以后才能再借。 */
+     execution.active = true;
++    execution.terminal_cause = 0;
+     /* 模式号 8 放在最高四位。根表按 4 KiB 对齐，右移 12 位换成物理页号。 */
+     uint64_t satp = (UINT64_C(8) << 60) | (root >> 12);
+     uintptr_t top = (uintptr_t)execution.stack + sizeof execution.stack;
+-    int64_t status = oslab_raw_user_run(satp, entry, sp, top, &execution.saved);
++    /* 无参任务的 argc 为 0。紧跟在它后面的是 argv 表的空指针。 */
++    uint64_t argv = execution.task_mode ? sp + 8 : 0;
++    int64_t status = oslab_raw_user_run(satp, entry, sp, top, &execution.saved, argv);
+     /* 已回到原页表。汇编的返回值描述程序结果，本函数返回的 0 表示这次执行已经完成。 */
+     *out = (struct oslab_user_result){status, status >= 0 ? 1 : 2};
+     /* 至此才可让下一次调用复用保存区和陷阱栈。 */
+@@ -115,11 +122,13 @@
+     if (frame->scause == 8) {
+         if (frame->x[17] == OSLAB_SYS_EXIT) {
+             uint64_t code = frame->x[10];
+-            /* 保留整个非负的 32 位有符号状态。超出范围时用 -EINVAL 结束这次执行。 */
++            /* 只有任务取低八位。实验三直接调用 exit(4660) 时要保留整个数。 */
++            if (execution.task_mode)
++                code = (uint8_t)code;
+             finish(frame, code <= INT32_MAX ? (int64_t)code : -OSLAB_EINVAL);
+         } else {
+-            /* 同步执行只提供 exit。其他调用把错误交给用户处理，程序仍可继续。 */
+-            frame->x[10] = (uint64_t)-OSLAB_ENOSYS;
++            int64_t result = execution.task_mode ? user_syscall(frame) : -OSLAB_ENOSYS;
++            frame->x[10] = (uint64_t)result;
+             /* ecall 占 4 字节，返回时要跳过它。 */
+             frame->sepc += 4;
+         }
+@@ -129,6 +138,7 @@
+             kernel_fail("取消用户程序的时钟失败");
+     } else if (!(frame->scause >> 63)) {
+         /* 同步异常若照原 sepc 返回，可能立刻重复触发。先记录原始现场，再终止这次执行。 */
++        execution.terminal_cause = frame->scause;
+         trap_report(frame);
+         finish(frame, -OSLAB_EFAULT);
+     } else {
+@@ -136,3 +146,25 @@
+     }
+     return true;
+ }
++
++/**
++ * @brief 借用同步入口执行无参数 ELF，按任务约定整理退出状态。
++ * @param root 任务私有根页表的物理地址，运行期间保持有效。
++ * @param entry 已装载的用户入口虚拟地址。
++ * @param sp 指向 argc 的用户栈地址，sp + 8 处是空的 argv 表。
++ * @param out 成功时写入低八位退出码或 128 加异常码低八位，并写入原因。
++ * @return 执行完成返回 0。保存区占用或参数错误时返回负错误码，保留原结果。
++ */
++int user_execute_task_root(uint64_t root, uint64_t entry, uint64_t sp,
++                           struct oslab_user_result *out) {
++    if (execution.active)
++        return -OSLAB_EBUSY;
++    /* 标志只在同步执行期间有效，返回前还原它，下一次短程序仍按原约定运行。 */
++    execution.task_mode = true;
++    int rc = user_execute_root(root, entry, sp, out);
++    execution.task_mode = false;
++    /* 任务接口要把异常原因折算为状态值，不能把同步入口的负错误码直接留给 join。 */
++    if (!rc && out->reason == 2)
++        out->status = (int64_t)(128 + (execution.terminal_cause & 255));
++    return rc;
++}

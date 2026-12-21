@@ -1,0 +1,16 @@
+/** @file
+ * @brief 物理区间 [0x82012000, 0x83012000) 经启动页表映射到
+ * [0xffffffc002012000, 0xffffffc003012000)，大小均为 16 MiB。
+ * 分配器返回虚拟地址。初始化时还会用链接符号核对可用区间。
+ */
+#ifndef OSLAB_HEAP_LAYOUT_H
+#define OSLAB_HEAP_LAYOUT_H
+#include <stdint.h>
+
+#define OSLAB_HEAP_LAYOUT_VIRT_START UINT64_C(0xffffffc002012000)
+#define OSLAB_HEAP_LAYOUT_VIRT_RESERVED_END UINT64_C(0xffffffc003012000)
+#define OSLAB_HEAP_LAYOUT_PHYS_START UINT64_C(0x82012000)
+#define OSLAB_HEAP_LAYOUT_PHYS_RESERVED_END UINT64_C(0x83012000)
+#define OSLAB_HEAP_LAYOUT_PAGE_SIZE UINT64_C(4096)
+
+#endif

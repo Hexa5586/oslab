@@ -1,0 +1,17 @@
+# 这些区间的起点和终点都用字节地址表示。end 是区间外的第一个地址。
+# 高半区的虚拟地址减去 direct_offset 得到物理地址。启动页表只映射用得上的部分。
+direct_offset = 0xffffffbf80000000
+
+# RAM 共 256 MiB，包含固件、内核、课程资源和普通页池。
+ram_start = 0x80000000
+ram_end = 0x90000000
+
+# 串口寄存器只用到 256 字节。页表按 4 KiB 映射它所在的一整页。
+uart_start = 0x10000000
+uart_end = 0x10000100
+rtc_start = 0x101000
+rtc_end = 0x102000
+
+# 留 64 KiB 放启动页表。工具会核对 kernel.ld 里的对应地址。
+table_start = 0x83013000
+table_end = 0x83023000

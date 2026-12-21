@@ -1,0 +1,2 @@
+# unified diff 用一个空格标明上下文里的空行，末尾几行也可能是这样的上下文。
+*/stages/**/*.patch whitespace=-blank-at-eol,-blank-at-eof

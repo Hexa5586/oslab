@@ -1,0 +1,1488 @@
+--- /dev/null
++++ lab7/src/argv_stack.rs
+@@ -0,0 +1,72 @@
++//! 先在内核堆里拼好参数帧。写入指针表的地址都属于用户，不能指向这个 Vec。
++//!
++//! 以 `cat notes` 为例，设 T 是栈顶。两个字符串加上结尾的 NUL 共占十个字节。
++//! 从 sp 起的五个八字节字依次是 2、T-10、T-6、0、0。总计 50 字节，按 16 字节
++//! 向下对齐后 sp 为 T-64，表与字符串之间留出 14 个字节的填充。
++
++use crate::abi;
++use alloc::{vec, vec::Vec};
++
++/// 用户栈的虚拟地址上界。栈向低地址生长，所以栈顶本身不占一个可写字节。
++pub const STACK_TOP: usize = abi::USER_STACK_TOP as usize;
++/// 最低可写的用户栈页起点，它的下一张低地址页保留作保护页。
++pub const STACK_LOW: usize = STACK_TOP - abi::USER_STACK_SIZE as usize;
++
++/// 用户程序入口所需的栈帧副本。把它复制到目标栈后即可释放内核中的副本。
++pub struct Frame {
++    /// 入口栈指针，按 16 字节对齐，指向存有 argc 的第一个八字节字。
++    pub sp: usize,
++    /// 对应用户区间 `sp..STACK_TOP` 的字节，依次含参数个数、指针、两个空指针、填充和字符串。
++    pub(crate) bytes: Vec<u8>,
++}
++
++/// 判断 `bytes` 是否是不含 NUL 的 UTF-8。空切片是合法空串，返回 true。
++/// 这里不检查长度，长度和字符串末尾另加的 NUL 由组装参数帧的一方处理。
++pub fn valid_argument(bytes: &[u8]) -> bool {
++    // 参数以零结尾，内容中的零会让用户程序提前停止。随后才检查整个字符串的编码。
++    !bytes.contains(&0) && core::str::from_utf8(bytes).is_ok()
++}
++
++impl Frame {
++    /// 计算用户地址时从栈顶往下走，访问临时副本时要减去 sp。
++    /// `args` 按 argv 顺序提供参数原文，不带结尾 NUL。成功返回拥有全部内容的 `Frame`，
++    /// 不再借用参数。个数、单项长度、编码、总长度或对齐后的帧大小不合要求时返回 `Err(())`。
++    pub fn prepare(args: &[&[u8]]) -> Result<Self, ()> {
++        if args.len() > abi::USER_ARGC_MAX as usize {
++            return Err(());
++        }
++        // 每个字符串都要在栈上另占一个 NUL。即使参数是空串，也要计一个字节。
++        let mut total = 0;
++        for arg in args {
++            if arg.len() > abi::USER_ARG_BYTES_MAX as usize || !valid_argument(arg) {
++                return Err(());
++            }
++            total += arg.len() + 1;
++        }
++        if total > abi::USER_ARG_TOTAL_BYTES_MAX as usize {
++            return Err(());
++        }
++
++        // 三个额外的字分别放 argc、argv 的结束指针和空 envp 的结束指针。
++        let sp = (STACK_TOP - total - (args.len() + 3) * 8) & !15;
++        // 向下对齐最多增加 15 个字节，所以要用对齐后的实际大小检查栈帧限制。
++        if STACK_TOP - sp > abi::SPAWN_MAXIMUM_INITIAL_FRAME_BYTES as usize {
++            return Err(());
++        }
++        // 先清零，两个结束指针、对齐空隙和各个 NUL 无需再逐个填入。
++        let mut bytes = vec![0; STACK_TOP - sp];
++        bytes[..8].copy_from_slice(&(args.len() as u64).to_le_bytes());
++
++        // 第 i 个字符串从高地址向下放。对应的指针始终写在第 i+1 个字。
++        let mut cursor = STACK_TOP;
++        for (i, arg) in args.iter().enumerate().rev() {
++            cursor -= arg.len() + 1;
++            // start 是临时数组的下标，写给用户的指针必须是完整的用户虚拟地址 cursor。
++            let start = cursor - sp;
++            bytes[start..start + arg.len()].copy_from_slice(arg);
++            let pointer = (i + 1) * 8;
++            bytes[pointer..pointer + 8].copy_from_slice(&(cursor as u64).to_le_bytes());
++        }
++        Ok(Self { sp, bytes })
++    }
++}
+--- lab6/src/elf_loader.rs
++++ lab7/src/elf_loader.rs
+@@ -1,15 +1,17 @@
+ //! 按 elf_validate 给出的段表逐页复制，再放用户栈。用户从未得到写代码页的权限。
+ 
++use crate::argv_stack;
+ use crate::elf_validate::{self, Image};
+ use crate::physical_pages as pages;
+ use crate::sv39::{self, Permissions};
++use crate::user_brk::UserHeap;
+ use crate::user_copy;
+ use alloc::boxed::Box;
+ 
+-/// 用户栈的虚拟地址上界，从这里向低地址安排初始栈帧。
+-const STACK_TOP: usize = crate::abi::USER_STACK_TOP as usize;
+ /// 栈中最低一张可写页的用户虚拟起点，栈下的保护页不计入。
+-const STACK_LOW: usize = STACK_TOP - crate::abi::USER_STACK_SIZE as usize;
++const STACK_LOW: usize = argv_stack::STACK_LOW;
++/// 预留给栈的用户地址上界，入口栈指针从这里向下安排。
++const STACK_TOP: usize = argv_stack::STACK_TOP;
+ /// 需要映射的整页数。当前栈长 64 KiB，每页 4 KiB，共 16 页。
+ const STACK_PAGES: usize = (STACK_TOP - STACK_LOW) / pages::PAGE_SIZE;
+ 
+@@ -18,7 +20,7 @@
+ pub enum Error {
+     /// 文件头、程序头或入口不符合可装载条件，保留解析器的错误。
+     Elf(elf_validate::Error),
+-    /// 无法从映像最后一个装载段的上界建立初始空堆。
++    /// 无法从映像确定堆起点，或参数内容、长度和栈帧大小不合约定。
+     Arguments,
+     /// 建立私有空间、装入段或分配栈页时的页表错误。
+     Memory(sv39::Error),
+@@ -36,6 +38,8 @@
+     pub entry: usize,
+     /// 用户第一次执行时的栈指针，按 16 字节对齐，指向存有 argc 的字。
+     pub initial_sp: usize,
++    /// 已写进用户栈的参数个数，不含指针表末尾的空指针。
++    pub argc: usize,
+ }
+ 
+ impl LoadedProgram {
+@@ -76,19 +80,20 @@
+     }
+ }
+ 
+-/// 将 `file` 中的 ELF 装入新空间，建立没有参数的用户栈，不切换当前根。
++/// 将 `file` 中的 ELF 和按顺序给出的参数字节串 `args` 装进一个新空间，不切换当前根。
+ /// 成功返回拥有全部私有页的 `LoadedProgram`，调用者之后负责释放。
+ /// 校验失败不建空间。装入途中出错先回收，回收成功返回原错误，回收失败返回 `Rollback`。
+-pub fn load(file: &[u8]) -> Result<LoadedProgram, Error> {
+-    // 先核对文件和堆起点，避免为不合法的输入创建任何页表。
++pub fn load(file: &[u8], args: &[&[u8]]) -> Result<LoadedProgram, Error> {
++    // 先核对文件、堆起点和参数，避免为不合法的输入创建任何页表。
+     let image = elf_validate::parse(file).map_err(Error::Elf)?;
+-    let heap = crate::user_brk::UserHeap::from_image(&image).ok_or(Error::Arguments)?;
++    let heap = UserHeap::from_image(&image).ok_or(Error::Arguments)?;
++    let stack = argv_stack::Frame::prepare(args).map_err(|_| Error::Arguments)?;
+     let space = sv39::Space::new(Some(heap)).map_err(Error::Memory)?;
+     let mut pending = LoadedProgram {
+         space,
+         entry: image.entry,
+-        // argc、argv[0]、envp[0] 都是 0，再留 8 字节让 sp 对齐。
+-        initial_sp: STACK_TOP - 32,
++        initial_sp: stack.sp,
++        argc: args.len(),
+     };
+     // 装到一半出错，问号先结束这个闭包。外层还能取回 pending，把已经装好的页一起归还。
+     let result = (|| {
+@@ -98,8 +103,7 @@
+             .space
+             .map_user_range_atomic(STACK_LOW, STACK_PAGES, Permissions::READ_WRITE)
+             .map_err(Error::Memory)?;
+-        // 入口从 sp 读到的 argc 和两个结束指针均为零。
+-        user_copy::copy_out(&pending.space, pending.initial_sp, &[0; 32]).map_err(Error::Copy)
++        user_copy::copy_out(&pending.space, stack.sp, &stack.bytes).map_err(Error::Copy)
+     })();
+     if let Err(error) = result {
+         // 若回收本身失败，问号优先返回 Rollback。成功时才返回最初的装载错误。
+--- lab6/src/kernel_api.rs
++++ lab7/src/kernel_api.rs
+@@ -1,6 +1,7 @@
+ //! S 态调用者传来内核指针。这里把输入借成切片，再把创建或等待的结果写回去。
+ 
+ use crate::{abi, elf_loader, task};
++use crate::lab_api::OslabArgument as Argument;
+ 
+ /// 把调度器的 `error` 转成 S 态调用者约定的负错误码。
+ fn task_error(error: task::Error) -> i32 {
+@@ -25,12 +26,12 @@
+     }
+ }
+ 
+-/// 从 `file` 中的 ELF 装载无参数程序并创建等待 `join` 的任务。
+-/// 成功返回非零任务号，失败返回对应的负错误码。文件只借用到装载完成。
+-fn create(file: &[u8]) -> Result<u64, i32> {
++/// 从 `file` 中的 ELF 和 `args` 给出的参数装载程序并创建等待 `join` 的任务。
++/// 成功返回非零任务号，失败返回对应的负错误码。文件和参数只借用到装载完成。
++fn create(file: &[u8], args: &[&[u8]]) -> Result<u64, i32> {
+     // 任务槽满时不用先分配页。真正记下任务号要等装载全部成功。
+     task::available_id().map_err(task_error)?;
+-    let program = elf_loader::load(file).map_err(load_error)?;
++    let program = elf_loader::load(file, args).map_err(load_error)?;
+     task::create_joinable(program).map_err(task_error)
+ }
+ 
+@@ -52,7 +53,58 @@
+     }
+     // 先检查空指针和长度上界，再依照调用者保证的内核缓冲区构造切片。
+     let file = unsafe { core::slice::from_raw_parts(elf, bytes as usize) };
+-    match create(file) {
++    match create(file, &[]) {
++        Ok(id) => {
++            unsafe { out.write(id) };
++            0
++        }
++        Err(error) => error,
++    }
++}
++
++/// 从 `elf` 起的 `bytes` 字节装载程序。`argc` 从 1 到 `USER_ARGC_MAX`，包含调用者给的 `argv[0]`。
++/// 每项记录字节长度，允许空串。字符串必须为不含零字节的 UTF-8，结尾的零由装载器补入。
++/// 成功向 `out` 写入任务号并返回 0，失败返回负错误码且清零非空输出。
++///
++/// # Safety
++/// 非空 `elf` 指向连续的文件数据，非空 `argv` 指向 `argc` 个对齐的记录。每段非空输入须在
++/// 一个分配对象内连续可读，调用期间保持不变。非空 `out` 指向独立、对齐且可写的 `u64`。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_task_create_args(
++    elf: *const u8,
++    bytes: u64,
++    argc: u64,
++    argv: *const Argument,
++    out: *mut u64,
++) -> i32 {
++    if out.is_null() {
++        return -abi::EINVAL as i32;
++    }
++    // 先覆盖可能留下的旧任务号，后续任何检查失败都不会让调用者误用旧值。
++    unsafe { out.write(0) };
++    if elf.is_null()
++        || bytes > isize::MAX as u64
++        || !(1..=abi::USER_ARGC_MAX as u64).contains(&argc)
++        || argv.is_null()
++    {
++        return -abi::EINVAL as i32;
++    }
++    // 先检查空指针和长度上界，再依照调用者保证的内核缓冲区构造切片。
++    let file = unsafe { core::slice::from_raw_parts(elf, bytes as usize) };
++    let views = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
++    let mut args = [&[][..]; abi::USER_ARGC_MAX as usize];
++    for (index, view) in views.iter().enumerate() {
++        // 空参数可以用空指针表示。Rust 的空切片仍要有非空地址，直接沿用上面的 &[]。
++        if view.length == 0 {
++            continue;
++        }
++        if view.length > abi::USER_ARG_BYTES_MAX as u64 || view.bytes.is_null() {
++            return -abi::EINVAL as i32;
++        }
++        args[index] = unsafe { core::slice::from_raw_parts(view.bytes, view.length as usize) };
++    }
++    // 只传入前 argc 项。数组末尾未使用的空切片不能算作额外参数。
++    match create(file, &args[..argc as usize]) {
+         Ok(id) => {
+             unsafe { out.write(id) };
+             0
+@@ -82,7 +134,7 @@
+     0
+ }
+ 
+-/// 让唯一任务运行到让出或退出，回到调用者的栈就返回 0。
++/// 让一个任务运行到让出、阻塞、被抢占或退出，回到调用者的栈就返回 0。
+ /// 调用者仍可以检查待回收任务的内存。调度重入或无任务可运行时返回 `-EBUSY`。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_task_run_once() -> i32 {
+@@ -90,7 +142,7 @@
+     task::run_once().map_or_else(task_error, |_| 0)
+ }
+ 
+-/// 持续运行到程序结束。成功返回 0，运行重入或没有待运行任务时返回 `-EBUSY`。
++/// 持续运行到所有任务结束。成功返回 0，运行重入或没有待运行任务时返回 `-EBUSY`。
+ /// S 态创建的程序还要等 `join` 取结果并回收。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_task_run() -> i32 {
+@@ -120,3 +172,11 @@
+     }
+     0
+ }
++
++/// 把标准输入交给任务 `id`，传 0 撤销指定。真正易主时唤醒仍在等待的旧读者。
++/// 成功返回 0，非零编号不属于存活任务时返回 `-ENOENT` 并保留原归属。
++#[unsafe(no_mangle)]
++pub extern "C" fn oslab_task_set_stdin_owner(id: u64) -> i32 {
++    // stdio 内部用正错误号。跨过 S 态接口时取负，成功分支把空结果映射为 0。
++    crate::stdio::set_stdin_owner(id).map_or_else(|error| -(error as i32), |_| 0)
++}
+--- lab6/src/main.rs
++++ lab7/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 在用户程序两次读同一字节之间，回到内核运行一段代码。
++//! 先让任务主动让出处理器，再让时钟打断计算，最后观察一个任务睡眠时另一个怎样继续。
+ 
+ extern crate alloc;
+ 
+@@ -10,6 +10,7 @@
+ pub use oslab_runtime as runtime;
+ pub use oslab_sbi as sbi;
+ 
++mod argv_stack;
+ mod diagnostic;
+ mod elf_loader;
+ mod elf_validate;
+@@ -18,6 +19,8 @@
+ pub mod pages {
+     include!(concat!(env!("OSLAB_TEACHING_DIR"), "/pages-rust.rs"));
+ }
++mod sleep;
++mod stdio;
+ mod sv39;
+ mod memory_api;
+ mod syscall;
+@@ -60,23 +63,17 @@
+     runtime::oslab_kernel_panic()
+ }
+ 
+-/// 先试用户堆增减，再跟踪一个任务怎样从 yield 之后继续执行直至退出。
++/// 依次观察主动让出、时钟抢占和定时唤醒，最后运行调度测试。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 把堆和暂停分开试。若前一项正常而后一项卡住，先看恢复后的指令地址。
++    // 第一对任务主动让出，随后才启用定时抢占。这样能分辨是谁把处理器交给下一个任务。
+     trap::install();
+     assert_eq!(unsafe { crate::pages::map_pool() }, 0);
+-    unsafe { teaching::run("heap") }.expect("伸缩用户堆");
+-
+-    // 这次自己分开执行 create、run_once 和 join，观察中间停下的地方。
+-    let id = unsafe { teaching::create(c"teaching/pause.elf", &[]) }.expect("创建暂停示例");
+-    assert_eq!(unsafe { lab_api::oslab_task_run_once() }, 0);
+-    let _ = console::oslab_println!("[内核] 第一次 run_once 已返回");
+-    let (mut status, mut reason) = (-1, 0);
+-    let rc = unsafe { lab_api::oslab_task_join(id, &mut status, &mut reason) };
+-    let _ = console::oslab_println!("[内核] join={} reason={} status={}", rc, reason, status);
+-    assert_eq!((rc, reason, status), (0, 1, 0));
+-    unsafe { lab_api::oslab_judge_lab_6_testcase() };
++    unsafe { teaching::run("yield") }.expect("两个任务分别让出处理器");
++    sleep::start_production_preemption();
++    unsafe { teaching::run("timer") }.expect("时钟打断计算");
++    unsafe { teaching::run("sleep") }.expect("等候 200 毫秒");
++    unsafe { lab_api::oslab_judge_lab_7_testcase() };
+     shutdown()
+ }
+ 
+--- /dev/null
++++ lab7/src/sleep.rs
+@@ -0,0 +1,159 @@
++//! 一个时钟要管三件事。有人跑完一片，有人睡够了，还有人在等串口。
++//! 回到调度器时，只有刚交出处理器的那一片可以撤掉。
++
++use crate::{
++    task, time,
++    trap::TrapFrame,
++    user_copy::{self, Direction},
++};
++use core::{
++    arch::asm,
++    sync::atomic::{AtomicBool, AtomicU64, Ordering},
++};
++
++/// 每轮时间片的长度。本机 10000 拍为 1 毫秒，调入任务时从当前时刻重新计算。
++const QUANTUM_TICKS: u64 = 10_000;
++/// 输入有等待者时每 10 毫秒检查一次串口。慢速模拟器上也应给用户任务留出运行时间。
++const INPUT_PERIOD: u64 = 100_000;
++/// 没有相应事件时使用的标记。传给固件时将中断推迟到计数器的最大值。
++const INFINITE: u64 = u64::MAX;
++
++/// 本轮时间片结束的绝对拍数。交出处理器或到期时清为 `INFINITE`。
++static QUANTUM: AtomicU64 = AtomicU64::new(INFINITE);
++/// 下一次串口轮询的绝对拍数。只要还有等待者，其他任务让出时不会推迟它。
++static NEXT_INPUT: AtomicU64 = AtomicU64::new(INFINITE);
++/// 时钟中断留下的抢占请求。在返回 U 态前取走，或由主动切走的任务一并清除。
++static EXPIRED: AtomicBool = AtomicBool::new(false);
++
++/// 在时间片、睡眠和输入中挑出下一次时钟中断的绝对时刻，更新固件预约。
++/// 没有事件就撤去旧期限，计算溢出或设置失败时停止。
++fn arm_event() {
++    let now = time::now();
++    let quantum = QUANTUM.load(Ordering::Relaxed);
++    let mut input = NEXT_INPUT.load(Ordering::Relaxed);
++    // 只在还没有约定时间时安排下一次检查。否则另一个任务不停 yield，输入就可能一直被推迟。
++    if !task::has_input_waiters() {
++        input = INFINITE;
++    } else if input == INFINITE {
++        input = now.checked_add(INPUT_PERIOD).expect("串口检查时刻溢出");
++    }
++    NEXT_INPUT.store(input, Ordering::Relaxed);
++    // 将尚未安排的项转成 None，让三个候选统一以刚才采样的 now 为基准比较。
++    let next = time::next_deadline(
++        now,
++        [
++            (quantum != INFINITE).then_some(quantum),
++            task::next_sleep_deadline(now),
++            (input != INFINITE).then_some(input),
++        ],
++    );
++    time::set_absolute(next).expect("无法设置下一次时钟中断");
++}
++
++/// 任务交还处理器时撤销本轮时间片和抢占请求。仍需安排睡眠或串口事件，避免空闲时无人唤醒。
++pub fn end_user_quantum() {
++    // 若仍沿用刚过期的时刻，固件会立即再次触发中断。
++    QUANTUM.store(INFINITE, Ordering::Relaxed);
++    EXPIRED.store(false, Ordering::Relaxed);
++    arm_event();
++}
++
++/// 刚选中一个任务，给它完整的一片。别人在这期间醒来，不能给它续期。
++fn arm_new_quantum() {
++    // 把时长换成绝对拍数。加法若回绕会被固件当作已经到期。
++    let next = time::now()
++        .checked_add(QUANTUM_TICKS)
++        .expect("时间片截止时刻溢出");
++    QUANTUM.store(next, Ordering::Relaxed);
++    arm_event();
++}
++
++/// 看 sie.STIE 是否已经打开。这样同一套切换代码也能用来先试主动让出。
++pub fn begin_user_quantum() {
++    let enabled: usize;
++    unsafe { asm!("csrr {}, sie", out(reg) enabled, options(nostack)) };
++    // 第 5 位是 STIE。只练习主动让出时不设置抢占期限。
++    if enabled & 32 != 0 {
++        arm_new_quantum();
++    }
++}
++
++/// 先关 S 态全局中断，设好期限，再允许 S 态时钟中断。进入 U 态以后就可以抢占。
++pub fn start_production_preemption() {
++    unsafe { asm!("csrci sstatus, 2", options(nostack)) };
++    // 在打开单独的时钟中断使能之前，先让固件有一个有效的目标时刻。
++    arm_new_quantum();
++    unsafe { asm!("csrs sie, {mask}", mask = in(reg) 1usize << 5, options(nostack)) };
++}
++
++/// 按 `frame` 中 a0 指向的请求睡眠，a1 指向可选的剩余时间输出，0 表示省略。
++/// 两个用户缓冲区各 16 字节。成功返回 `Ok(())`，参数、地址或换算有误返回正错误号。
++/// 只有实际睡眠并被唤醒后才把剩余时间写成零。
++pub(crate) fn sleep(frame: &TrapFrame) -> Result<(), i64> {
++    let remainder = frame.x[11];
++    let mut bytes = [0; 16];
++    // 先查完整请求和可选输出的读写权限。返回闭包后再换栈，避免跨越等待持有任务表。
++    task::with_current_space(|space| {
++        user_copy::validate(space, frame.x[10], 16, Direction::ReadFromUser)?;
++        if remainder != 0 {
++            user_copy::validate(space, remainder, 16, Direction::WriteToUser)?;
++        }
++        user_copy::copy_in(space, frame.x[10], &mut bytes)
++    })
++    .map_err(user_copy::Error::errno)?;
++    // 两个有符号 64 位数，按小端序存放。用户不一定把它们放在同一页里。
++    let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
++    let nanos = i64::from_le_bytes(bytes[8..].try_into().unwrap());
++    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
++        return Err(crate::abi::EINVAL);
++    }
++    // 时长为零仍须通过上述地址检查，但不用调度，也不写剩余时间。
++    if seconds == 0 && nanos == 0 {
++        return Ok(());
++    }
++    let deadline = time::absolute_deadline(time::now(), seconds as u64, nanos as u32)
++        .ok_or(crate::abi::EOVERFLOW)?;
++
++    // 在这行让出处理器。等我们再运行时，才能把剩余时间写回去。
++    task::sleep_current(deadline);
++    // 此时重新借用同一任务的空间。若已验证的输出突然不可写，说明映射意外发生了变化。
++    if remainder != 0 {
++        task::with_current_space(|space| user_copy::copy_out(space, remainder, &[0; 16]))
++            .expect("唤醒后应能写回剩余时间");
++    }
++    Ok(())
++}
++
++/// 处理已到期的睡眠和输入。时间片也到期时，先记下轮换请求。
++pub fn timer() {
++    let now = time::now();
++    // 同一拍到期的睡眠先入队，然后才轮到等输入的任务。
++    let mut woke = task::wake_due(now);
++    let input = NEXT_INPUT.load(Ordering::Relaxed);
++    if input != INFINITE && time::reached(now, input) {
++        // 本次预约已经用掉。仍有读者时由 arm_event 安排下一次检查。
++        NEXT_INPUT.store(INFINITE, Ordering::Relaxed);
++        woke += usize::from(crate::stdio::poll_stdin());
++    }
++    let quantum = QUANTUM.load(Ordering::Relaxed);
++    if task::current_id().is_some() && quantum != INFINITE && time::reached(now, quantum) {
++        // 清除已过期的期限，防止在返回用户态之前被同一次时钟反复打断。
++        EXPIRED.store(true, Ordering::Relaxed);
++        QUANTUM.store(INFINITE, Ordering::Relaxed);
++    }
++
++    // 刚刚叫醒了一个任务，调度器会替它设下一次时钟。先撤下已经到期的那一次。
++    if task::current_id().is_none() && woke > 0 {
++        time::set_absolute(INFINITE).expect("无法取消空闲时钟");
++    } else {
++        arm_event();
++    }
++}
++
++/// 检查 `frame` 中的 SPP。只有确定下一步要回到 U 态时，才兑现时钟留下的抢占请求。
++pub fn before_user_return(frame: &mut TrapFrame) {
++    // 利用短路求值，返回 S 态时不会执行 swap，请求会留到下一次返回用户态。
++    if frame.sstatus & 0x100 == 0 && EXPIRED.swap(false, Ordering::Relaxed) {
++        task::yield_current();
++    }
++}
+--- /dev/null
++++ lab7/src/stdio.rs
+@@ -0,0 +1,145 @@
++//! 串口一次给出一个字节。先看看是谁在等它，再看交给用户时要写到哪里。
++
++use crate::{abi, runtime::KernelCell, task, user_copy};
++
++/// 串口输入的共享状态。读者可能在等待期间失去前台，待领字节则一直保留到真正读取。
++struct Input {
++    /// 获准读取的任务号，0 表示暂时没有前台读者。
++    owner: u64,
++    /// 每次输入易主加一。即使归属经历 A → B → A，代次也能让 A 认出先前的请求已失效。
++    generation: u64,
++    /// 轮询取到但还没交给用户的一个字节。`None` 表示空，`Some(0)` 是有效数据。
++    pending: Option<u8>,
++}
++
++/// 内核和时钟中断共享的串口状态，初始无人持有。只在短操作中借用，切换任务前必须归还。
++static INPUT: KernelCell<Input> = KernelCell::new(Input {
++    owner: 0,
++    generation: 0,
++    pending: None,
++});
++
++/// 将 `id` 与当前读者编号比较，相等返回 `true`。传入 0 可以判断暂时是否没有读者。
++pub(crate) fn owns_stdin(id: u64) -> bool {
++    // 只取比较结果，结束借用后调用者才能继续操作其他任务或改变归属。
++    INPUT.with(|input| input.owner == id)
++}
++
++/// 把标准输入交给已经核实的任务 `id`，传 0 撤销指定。换人时唤醒旧读者，使原来的 read 能结束。
++/// 没有换人时让它继续等待，两种情况下都保留暂存字节。
++pub(crate) fn change_stdin_owner(id: u64) {
++    let previous = INPUT.with(|input| {
++        let previous = input.owner;
++        // 相同编号不用增加代次，否则重复指定同一任务也会使其未完成的 read 失败。
++        if previous == id {
++            return None;
++        }
++        input.owner = id;
++        input.generation = input.generation.wrapping_add(1);
++        Some(previous)
++    });
++    // 先结束对 INPUT 的借用，再通知调度器。原来没有读者时无需唤醒。
++    if let Some(old) = previous.filter(|old| *old != 0) {
++        task::wake_input(old);
++    }
++}
++
++/// 由内核指定读者 `id`，传 0 取消前台资格。成功返回 `Ok(())`。
++/// 任务不存在或已退出时返回 `ENOENT`，保留现有读者和代次。
++pub fn set_stdin_owner(id: u64) -> Result<(), i64> {
++    // 只对非零编号查询任务表，确保新读者仍有机会运行。
++    if id != 0 && !task::is_live(id) {
++        return Err(abi::ENOENT);
++    }
++    change_stdin_owner(id);
++    Ok(())
++}
++
++/// 时钟中断中轮询串口，最多暂存一个字节。成功唤醒等待读取的前台任务才返回 `true`。
++/// 没有等待者时不碰串口。写入用户内存的工作留给 `read_stdin`。
++pub fn poll_stdin() -> bool {
++    if !task::has_input_waiters() {
++        return false;
++    }
++    let reader = INPUT.with(|input| {
++        // 上次取出的字节还没交给用户时，不再读串口，以免覆盖暂存内容。
++        if input.pending.is_none() {
++            input.pending = crate::uart::try_get();
++        }
++        input.pending.map(|_| input.owner)
++    });
++    reader.is_some_and(task::wake_input)
++}
++
++/// 让前台任务从标准输入 `fd`（0）读一个字节到用户地址 `address`。`count` 表示目的区总字节数。
++/// 检查身份后，零长度请求直接返回 `Ok(0)`。其他请求可阻塞，读到一个字节即返回 `Ok(1)`。
++/// 描述符不对或失去前台返回 `EBADF`，无当前任务返回 `EPERM`，用户地址错误沿用验证结果。
++pub fn read_stdin(fd: usize, address: usize, count: usize) -> Result<usize, i64> {
++    if fd != 0 {
++        return Err(abi::EBADF);
++    }
++    let id = task::current_id().ok_or(abi::EPERM)?;
++    // 在首次阻塞前一起记下所有者和代次，醒来后才能识别输入是否曾被转交。
++    let (owner, generation) = INPUT.with(|input| (input.owner, input.generation));
++    if owner != id {
++        return Err(abi::EBADF);
++    }
++    if count == 0 {
++        return Ok(0);
++    }
++    loop {
++        // 每次醒来都重查整个目的区。哪怕仅最后一页不可写，也不能先取走按键。
++        task::with_current_space(|space| {
++            user_copy::validate(space, address, count, user_copy::Direction::WriteToUser)
++        })
++        .map_err(user_copy::Error::errno)?;
++        // 先取走轮询留下的字节。只有没有暂存字节时，or_else 才会尝试从串口读一个。
++        let pending = INPUT.with(|input| input.pending.take());
++        if let Some(byte) = pending.or_else(crate::uart::try_get) {
++            // 验证到复制之间没有切换任务，目的页仍然可写。只把一个字节写到用户缓冲区开头。
++            task::with_current_space(|space| {
++                user_copy::copy_out(space, address, &[byte]).expect("刚检查过的地址应当可写")
++            });
++            return Ok(1);
++        }
++
++        // 到这里始终关着中断。先登记等待再换栈，期间没有借用 INPUT 或任务表。
++        task::block_input();
++        // 代次改变就结束旧请求，即使现在又是同一个任务持有前台也不能继续读取。
++        if INPUT.with(|input| input.generation) != generation {
++            return Err(abi::EBADF);
++        }
++    }
++}
++
++/// 从用户地址 `address` 向串口写出 `count` 个字节，`fd` 只接受标准输出 1 或标准错误 2。
++/// 成功返回请求字节数，长度为 0 时不访问缓冲区。描述符错误返回 `EBADF`，地址错误沿用用户复制结果。
++pub fn write(fd: usize, address: usize, count: usize) -> Result<usize, i64> {
++    if fd != 1 && fd != 2 {
++        return Err(abi::EBADF);
++    }
++    task::with_current_space(|space| {
++        // 发往串口的字节无法撤回，必须先检查全部源页。后一页出错时，第一页的内容也不会发出。
++        user_copy::validate(space, address, count, user_copy::Direction::ReadFromUser)
++            .map_err(user_copy::Error::errno)?;
++        let mut bytes = [0; 128];
++        let mut done = 0;
++        while done < count {
++            // 内核只留 128 字节中转空间。最后一批可能更短，只复制和发送尚未处理的部分。
++            let n = (count - done).min(bytes.len());
++            user_copy::copy_in(space, address + done, &mut bytes[..n])
++                .map_err(user_copy::Error::errno)?;
++            crate::uart::write(&bytes[..n]);
++            done += n;
++        }
++        Ok(count)
++    })
++}
++
++/// 任务 `id` 退出时，只有它仍持有前台才撤销读者。此后没有任务能读，直到内核再次指定。
++pub fn on_task_exit(id: u64) {
++    // 后台任务退出不能使前台任务正在等待的 read 失效。
++    if owns_stdin(id) {
++        change_stdin_owner(0);
++    }
++}
+--- lab6/src/syscall.rs
++++ lab7/src/syscall.rs
+@@ -18,7 +18,10 @@
+         abi::SYS_EXIT => task::exit_current_with_status(a0 as u8 as i32),
+         // 这里只准备 yield 的成功值。要等它写入陷阱帧，才能真正切换任务。
+         abi::SYS_YIELD => Ok(0),
+-        abi::SYS_WRITE => task::write(a0, a1, a2),
++        abi::SYS_READ => crate::stdio::read_stdin(a0, a1, a2),
++        abi::SYS_WRITE => crate::stdio::write(a0, a1, a2),
++        // 睡眠直接使用帧内的用户参数，阻塞和恢复后的结果处理交给睡眠服务。
++        abi::SYS_SLEEP => crate::sleep::sleep(frame).map(|_| 0),
+         _ => Err(abi::ENOSYS),
+     };
+ 
+--- lab6/src/task.rs
++++ lab7/src/task.rs
+@@ -1,10 +1,14 @@
+-//! 这里只有一个任务。用两份内核现场就能看清 yield 在哪里停下，又从哪里接着走。
+-
+-use crate::{elf_loader::LoadedProgram, runtime::KernelCell, sv39::Space};
++//! 调度器和每个任务各有一份内核现场。找一找两处 oslab_task_switch，
++//! 沿着它们的两个参数，就能追到一次 yield 从哪张栈出发、在哪张栈上返回。
++
++use crate::runtime::KernelCell;
++use crate::{elf_loader::LoadedProgram, sv39::Space};
++use alloc::collections::VecDeque;
+ use core::arch::{asm, global_asm};
+-
+ global_asm!(include_str!("task_switch.S"));
+ 
++/// 同时占用的任务槽数上限。退出后仍在等 `join` 的任务也占一个槽。
++const CAPACITY: usize = 4;
+ /// 每个任务的内核栈大小，单位为字节。32 KiB 中同时保留陷阱帧和未返回的内核调用。
+ const STACK_SIZE: usize = 32 * 1024;
+ 
+@@ -65,22 +69,21 @@
+     fn oslab_task_enter(entry: usize, sp: usize, kernel_sp: usize, argc: usize) -> !;
+ }
+ 
+-/// 独立的内核栈。内部字节数组以 16 字节对齐，使用高地址一端作为初始栈顶。
+-#[repr(align(16))]
+-struct Stack([u8; STACK_SIZE]);
+-
+-/// 任务内核栈放在静态区。即使临时借用结束，汇编保存的栈地址也始终有效。
+-static mut STACK: Stack = Stack([0; STACK_SIZE]);
+-
+-/// 返回唯一的任务内核栈起始地址，向上加 `STACK_SIZE` 才是栈顶。
+-/// 用裸指针取地址，避免为仍有活动帧的整张栈创建可变引用。
+-fn stack_base() -> *mut u8 {
+-    // 元组字段 .0 是栈的字节数组。cast 取同一地址的字节指针，便于按字节加偏移。
+-    unsafe { (&raw mut STACK.0).cast() }
++/// 已占用任务槽的执行状态。空槽由 `Option::None` 单独表示。
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum TaskState {
++    /// 排在就绪队列中，等待下一次分配处理器。
++    Runnable,
++    /// 持有处理器，也包括内核为它处理系统调用的时间。
++    Running,
++    /// 暂时离开就绪队列，具体在等什么由 `Wait` 记录。
++    Sleeping,
++    /// 退出结果已经写好，任务只能等待回收。
++    Exited,
+ }
+ 
+ /// 创建、运行或等待任务时可能遇到的错误。`kernel_api` 将其转换为 S 态接口的负错误码。
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Error {
+     /// 没有空槽。尚未被回收的退出任务仍占着位置。
+     Full,
+@@ -90,60 +93,126 @@
+     AlreadyRunning,
+     /// 找不到这个任务号，可能未创建，也可能已经回收。
+     NotJoinable,
+-    /// 开始运行时没有可执行的任务。
++    /// 开始运行时没有可执行的任务。若还有等待者，调度器会先等它醒来。
+     NoRunnable,
++}
++
++/// 任务被挂起的原因。只有匹配的事件能让它重新入队。
++#[derive(Clone, Copy, Eq, PartialEq)]
++enum Wait {
++    /// 没有等待事件，唤醒后也回到这个值。
++    None,
++    /// 等待 `time` 硬件计数器到达给定的绝对拍数。
++    Timer(u64),
++    /// 等标准输入可读，或输入归属变更使原请求失效。
++    Input,
+ }
+ 
+ /// 一次成功创建所拥有的程序和执行状态。任务交出处理器后，记录仍保留到最终回收。
+ struct Task {
+     /// 本次启动内从 1 开始分配的身份编号，复用槽时会换新号。
+     id: u64,
++    /// 是否可调度、可唤醒或可回收，以此状态为准。
++    state: TaskState,
++    /// 退出时保存给 `join` 的状态和原因。正常退出原因为 1，用户异常为 2，运行中为 `None`。
++    terminal: Option<(i32, u32)>,
++    /// 为真时保留退出结果和关联资源，直到 `join` 允许回收。
++    retain_until_join: bool,
++    /// 下一次调入时恢复的内核现场，与任务专用的内核栈配套。
++    context: KernelContext,
++    /// 阻塞时匹配唤醒事件，其他时候为 `Wait::None`。
++    wait: Wait,
+     /// 任务拥有的私有地址空间和初次进入 U 态时所需的寄存器值。
+     program: LoadedProgram,
+-    /// 当前是否正在执行这个用户程序或它触发的内核调用。
+-    running: bool,
+-    /// 退出时保存给 `join` 的状态和原因。正常退出原因为 1，用户异常为 2，运行中为 `None`。
+-    terminal: Option<(i32, u32)>,
+-    /// 下一次调入时恢复的内核现场，与任务专用的内核栈配套。
+-    context: KernelContext,
+-}
+-
+-/// 唯一任务槽和随内核保留的状态。取走任务时保留下一个可分配编号。
+-struct Slot {
++}
++
++/// 独立的内核栈。内部字节数组以 16 字节对齐，使用高地址一端作为初始栈顶。
++#[repr(align(16))]
++struct Stack([u8; STACK_SIZE]);
++
++/// 每个槽独占一张内核栈，静态分配使栈地址在换出、重新调入期间保持不变。
++static mut STACKS: [Stack; CAPACITY] = [const { Stack([0; STACK_SIZE]) }; CAPACITY];
++
++/// 返回槽 `slot` 对应的内核栈起始地址，向上加 `STACK_SIZE` 才是栈顶。
++/// 用裸指针取地址，避免为仍有活动帧的整张栈创建可变引用。下标超出容量会触发边界检查。
++fn stack_base(slot: usize) -> *mut u8 {
++    // 先选槽，再通过元组字段 .0 取得数组首地址。cast 只改变指针类型。
++    unsafe { (&raw mut STACKS[slot].0).cast() }
++}
++
++/// 单核调度器。任务号标识一次创建，槽号只用于当前任务表和队列的内部寻址。
++struct Scheduler {
++    /// 按固定下标存放任务，`None` 表示可重新分配。
++    slots: [Option<Task>; CAPACITY],
++    /// 队中只存就绪任务的槽下标。取队首运行，让出或被唤醒时追加到队尾。
++    ready: VecDeque<usize>,
++    /// 当前运行任务的槽下标。控制权回到调度器时为 `None`。
++    current: Option<usize>,
+     /// 下一次创建成功要发的任务号。只递增，不随任务回收而回退。
+     next_id: u64,
+-    /// `None` 表示可创建。即使任务已经退出，回收前这里仍为 `Some`。
+-    task: Option<Task>,
+-    /// `run_once` 调用者的现场。任务让出或退出时从这里恢复。
+-    caller: KernelContext,
+-}
+-
+-/// 单核的任务存储。只在 `with` 闭包内借用，进入用户态前必须归还，系统调用还会用到它。
+-static SLOT: KernelCell<Slot> = KernelCell::new(Slot {
++    /// 保存 `run` 或 `run_once` 调用者的现场，用来切回调度器。
++    boot: KernelContext,
++    /// 进入调度循环至返回期间为真，拒绝覆盖外层调用现场的嵌套运行。
++    started: bool,
++}
++
++/// 单核调度表，操作期间关闭 SIE。换栈、等待中断或调用可能重入的函数前，
++/// 必须先走出 `with`，以便另一条路径能重新借用同一张表。
++static SCHEDULER: KernelCell<Scheduler> = KernelCell::new(Scheduler {
++    slots: [const { None }; CAPACITY],
++    ready: VecDeque::new(),
++    current: None,
+     next_id: 1,
+-    task: None,
+-    caller: KernelContext::EMPTY,
++    boot: KernelContext::EMPTY,
++    started: false,
+ });
++
++impl Scheduler {
++    /// 借用已占用的 `slot` 中的任务，返回可修改的记录。下标越界或指向空槽都说明调度状态有误。
++    fn task(&mut self, slot: usize) -> &mut Task {
++        // as_mut 只借出槽内记录，不会像 take 那样把任务移走。
++        self.slots[slot].as_mut().unwrap()
++    }
++
++    /// 按任务号 `id` 返回可变记录，包括未回收的退出任务。`flatten` 跳过空槽，没有匹配就返回 `None`。
++    fn find(&mut self, id: u64) -> Option<&mut Task> {
++        // 迭代器保留可变借用，find 一旦匹配编号，就能原地修改那个任务。
++        self.slots.iter_mut().flatten().find(|t| t.id == id)
++    }
++
++    /// 返回第一个空槽的下标，仅查询，不占用。所有槽都已分配时返回 `None`。
++    fn free_slot(&self) -> Option<usize> {
++        // position 返回第一个匹配位置，刚好能同时用作任务表和内核栈数组的下标。
++        self.slots.iter().position(Option::is_none)
++    }
++
++    /// 若仍有任务等待事件则返回真。就绪队列为空时用它区分暂时空闲和运行结束。
++    fn has_sleepers(&self) -> bool {
++        self.slots
++            .iter()
++            // 只要有一个占用中的槽处于阻塞状态就能结束查找。
++            .any(|s| s.as_ref().is_some_and(|t| t.state == TaskState::Sleeping))
++    }
++}
+ 
+ /// 检查空槽，返回可用的候选任务号。没有空槽报 `Full`，编号用尽报 `IdExhausted`。
+ /// 空槽可以复用，任务号只发一次。直到创建成功才递增计数，装载失败不会浪费编号。
+ pub fn available_id() -> Result<u64, Error> {
+-    SLOT.with(|slot| {
+-        if slot.task.is_some() {
+-            return Err(Error::Full);
+-        }
+-        // 任务号将作为有符号返回值使用，高位不能占用。
+-        if slot.next_id > i64::MAX as u64 {
++    SCHEDULER.with(|state| {
++        state.free_slot().ok_or(Error::Full)?;
++        // 用户接口用负数表示错误，成功的编号要能装进正的 i64。
++        if state.next_id > i64::MAX as u64 {
+             return Err(Error::IdExhausted);
+         }
+-        Ok(slot.next_id)
++        Ok(state.next_id)
+     })
+ }
+ 
+ /// 接管已装载的 `program`，成功返回非零任务号。退出后保留结果，等待 `join` 取走。
+ /// 槽满或编号用尽时释放程序资源并返回相应错误。
+ pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
+-    let id = match available_id() {
++    let prepared = available_id();
++    let id = match prepared {
+         Ok(id) => id,
+         Err(e) => {
+             // 所有权还没交给任务槽，须由创建者收回程序页和页表。
+@@ -151,38 +220,65 @@
+             return Err(e);
+         }
+     };
+-    SLOT.with(|slot| {
+-        // 确认可以创建之后才占用槽。成功记录任务后再消耗这个编号。
+-        slot.task = Some(Task {
++    SCHEDULER.with(|state| {
++        // 单核上此处尚未切出，刚才检查过的空槽仍然可用。
++        let slot = state.free_slot().unwrap();
++        let top = stack_base(slot) as usize + STACK_SIZE;
++        state.slots[slot] = Some(Task {
+             id,
++            state: TaskState::Runnable,
++            terminal: None,
++            retain_until_join: true,
++            context: KernelContext::entry(task_entry, top),
++            wait: Wait::None,
+             program,
+-            running: false,
+-            terminal: None,
+-            context: KernelContext::entry(task_entry, stack_base() as usize + STACK_SIZE),
+         });
+-        slot.next_id += 1;
+-    });
+-    Ok(id)
++        // 直到初始现场和程序都齐备才发布任务号并入队。
++        state.next_id += 1;
++        state.ready.push_back(slot);
++        Ok(id)
++    })
++}
++
++/// 返回此刻持有处理器的任务号。若调度器正选取任务或空闲等待则返回 `None`。
++pub fn current_id() -> Option<u64> {
++    // 两个问号依次处理没有当前下标和槽中没有任务两种情况，不把借用带出闭包。
++    SCHEDULER.with(|state| Some(state.slots[state.current?].as_ref()?.id))
++}
++
++/// 按任务号 `id` 返回此刻的状态副本。已退出仍可查询，未创建或已回收则为 `None`。
++pub fn state_of(id: u64) -> Option<TaskState> {
++    // map 只复制状态枚举。找不到记录时保留 None，和 Exited 区分开。
++    SCHEDULER.with(|state| state.find(id).map(|t| t.state))
++}
++
++/// 只有 `id` 对应的任务还能运行或被唤醒时才返回真。已退出但尚未 `join` 的任务仍然占槽，
++/// 不能再用它的身份执行操作。
++pub fn is_live(id: u64) -> bool {
++    // 仅仅找到记录还不够，必须排除 Exited。
++    matches!(
++        state_of(id),
++        Some(TaskState::Runnable | TaskState::Running | TaskState::Sleeping)
++    )
+ }
+ 
+ /// 按任务号 `id` 借出 S 态地址空间句柄。查无此号时返回 `None`。
+ /// 可以在退出后、回收前检查程序最后写的内容。借用者不能销毁空间，任务回收后句柄立即失效。
+ pub fn address_space(id: u64) -> Option<*mut core::ffi::c_void> {
+-    SLOT.with(|slot| {
+-        let task = slot.task.as_mut().filter(|t| t.id == id)?;
++    SCHEDULER.with(|state| {
++        let task = state.find(id)?;
+         // 取 Box 所指对象的地址。外层任务记录仍持有它，裸指针不会延长生命周期。
+-        Some((&raw mut *task.program.space).cast())
++        Some((&raw mut *task.program.space as *mut Space).cast())
+     })
+ }
+ 
+ /// 让 `action` 短暂访问当前程序，例如调整 `brk`，返回闭包的结果。
+ /// 必须有正在运行的任务。借用期间不能换栈或再次借用任务表。
+ pub(crate) fn with_current_program<T>(action: impl FnOnce(&mut LoadedProgram) -> T) -> T {
+-    SLOT.with(|slot| {
+-        let task = slot.task.as_mut().expect("用户程序已经装好");
+-        assert!(task.running);
+-        // 闭包结束后归还可变借用，任务仍持有自己的程序。
+-        action(&mut task.program)
++    SCHEDULER.with(|state| {
++        // 调用者必须处在任务上下文。空闲调度器没有可供访问的当前程序。
++        let slot = state.current.expect("当前程序仍在运行");
++        action(&mut state.task(slot).program)
+     })
+ }
+ 
+@@ -193,54 +289,286 @@
+     with_current_program(|program| action(&program.space))
+ }
+ 
+-/// 运行唯一的任务直至下次 `yield` 或退出，返回 `Ok(())`。首次从 `task_entry` 开始，
+-/// 以后接在 `return_to_caller` 换栈处。无可运行任务报 `NoRunnable`，重入报 `AlreadyRunning`。
++/// 等待任务 `id` 并回收它，成功返回状态和原因。一次只调度一轮，目标退出即可取结果，即使别的任务还在循环。
++/// 未知或已回收的编号报 `NotJoinable`，无法继续运行时将调度错误交给调用者。
++pub fn join(id: u64) -> Result<(i32, u32), Error> {
++    loop {
++        // 先复制已保存的终态，再解除保留。此后回收可以清空整个任务槽。
++        let result = SCHEDULER.with(|state| {
++            let task = state.find(id).ok_or(Error::NotJoinable)?;
++            if task.terminal.is_some() {
++                task.retain_until_join = false;
++            }
++            Ok(task.terminal)
++        })?;
++        if let Some(result) = result {
++            reap_exited();
++            return Ok(result);
++        }
++        // 目标还没结束。退出借用后再调度，否则下一个任务无法访问同一张表。
++        run_once()?;
++    }
++}
++
++/// 在调度器栈上回收已经退出且无须再等 `join` 的任务，归还用户页和页表并清空内核栈。
++/// 若当前栈或根表仍属于退出任务，立即停止，防止擦掉返回地址或正在使用的映射。
++pub fn reap_exited() {
++    // 回收过程中不换栈、不切换页表，读取一次实际的 sp 和 satp 即可检查所有槽。
++    let sp: usize;
++    let satp: usize;
++    unsafe {
++        asm!("mv {}, sp", out(reg) sp, options(nostack));
++        asm!("csrr {}, satp", out(reg) satp, options(nostack))
++    };
++    for slot in 0..CAPACITY {
++        let program = SCHEDULER.with(|state| {
++            let task = state.slots[slot].as_ref()?;
++            if state.current == Some(slot)
++                || task.state != TaskState::Exited
++                || task.retain_until_join
++            {
++                return None;
++            }
++            let low = stack_base(slot) as usize;
++            assert!(sp < low || sp >= low + STACK_SIZE, "还在退出任务的栈上");
++            // satp 低 44 位是根表物理页号，根地址先右移 12 位才能比较。
++            assert_ne!(
++                satp & ((1usize << 44) - 1),
++                task.program.space.root >> 12,
++                "退出任务的页表仍在使用"
++            );
++            Some(state.slots[slot].take()?.program)
++        });
++        // 取出程序后，任务表借用已经结束。确认栈不再使用，才可以把旧内容清零。
++        if let Some(program) = program {
++            program.release().expect("归还退出任务的用户页和页表");
++            unsafe { stack_base(slot).write_bytes(0, STACK_SIZE) };
++        }
++    }
++}
++
++/// 连续调度到没有就绪和等待任务，成功返回 `Ok(())`。需要 `join` 的退出结果仍保留。
++/// 重入报 `AlreadyRunning`，起初既无就绪任务也无等待者报 `NoRunnable`。
++pub fn run() -> Result<(), Error> {
++    // 关闭单轮限制。一个任务让出处理器后，调度器会接着取下一个任务。
++    run_mode(false)
++}
++
++/// 等到有任务就绪，运行到它下一次让出、阻塞、被抢占或退出，成功返回 `Ok(())`。
++/// 重入报 `AlreadyRunning`，开始时没有就绪或等待任务报 `NoRunnable`。
+ pub fn run_once() -> Result<(), Error> {
+-    let (caller, next) = SLOT.with(|slot| {
+-        let task = slot.task.as_mut().ok_or(Error::NoRunnable)?;
+-        if task.running {
++    // 单轮从选中任务算起，等候就绪期间的空闲中断不会提前结束这一轮。
++    run_mode(true)
++}
++
++/// `single_round` 为真时只等一个任务交回一次处理器，为假时持续调度到全部结束。
++/// 返回 `Ok(())` 表示所需轮次完成。拒绝调度重入或在没有任务可运行、可等候时启动。
++fn run_mode(single_round: bool) -> Result<(), Error> {
++    SCHEDULER.with(|state| {
++        // 只有一份 boot 现场，嵌套调用会覆盖外层返回点。
++        if state.started {
+             return Err(Error::AlreadyRunning);
+         }
+-        if task.terminal.is_some() {
++        if state.ready.is_empty() && !state.has_sleepers() {
+             return Err(Error::NoRunnable);
+         }
+-        // 先标记为运行中，以便系统调用能找到本任务的地址空间。
+-        task.running = true;
+-        unsafe { task.program.space.activate() };
+-        Ok((&raw mut slot.caller, &raw const task.context))
++        state.started = true;
++        Ok(())
+     })?;
+-    // 两个地址在静态区，互不重叠。换栈前已经归还了 SLOT 的借用。
+-    unsafe { oslab_task_switch(caller, next) };
++    loop {
++        let next = SCHEDULER.with(|state| state.ready.pop_front());
++        // 队列空时先恢复启动页表。只要还有阻塞者，就不能当作所有任务已结束。
++        let Some(slot) = next else {
++            unsafe { crate::sv39::activate_boot() };
++            if !SCHEDULER.with(|state| state.has_sleepers()) {
++                break;
++            }
++            // 就绪队列空了，可能还有人在等时钟或输入。醒来后短暂打开 SIE，
++            // 让中断处理程序把人放回就绪队列。回来时重新取队首。
++            // 先在 SIE 关闭时执行 wfi。若提前开中断，唯一的唤醒可能在等待前就已处理完。
++            unsafe {
++                asm!(
++                    "wfi",
++                    "csrsi sstatus, 2",
++                    "csrci sstatus, 2",
++                    options(nostack)
++                )
++            };
++            continue;
++        };
++        crate::sleep::begin_user_quantum();
++
++        // 记录当前槽和状态，激活新页表。闭包只带出汇编马上要用的两个地址。
++        let (boot, next) = SCHEDULER.with(|state| {
++            state.current = Some(slot);
++            let task = state.slots[slot].as_mut().unwrap();
++            task.state = TaskState::Running;
++            unsafe { task.program.space.activate() };
++            (&raw mut state.boot, &raw const task.context)
++        });
++        // 两个保存区在静态表的不同位置。关中断，直到汇编用完两个地址，表不会再变。
++        // 换到任务栈后，它可以重新借用调度表。等它把 CPU 交回来，才执行下一行。
++        unsafe { oslab_task_switch(boot, next) };
++        // 到这里已经回到调度器自己的栈，退出任务的栈才能清零。
++        reap_exited();
++        if single_round {
++            break;
++        }
++    }
++    SCHEDULER.with(|state| state.started = false);
+     Ok(())
+ }
+ 
+-/// 反复运行到任务结束，取得终态后返回 `Ok(())`。若没有待运行任务或已经在运行，返回 `run_once` 的错误。
+-pub fn run() -> Result<(), Error> {
+-    loop {
+-        // yield 只结束一轮。只有已保存退出结果时，才能离开循环。
+-        run_once()?;
+-        if SLOT.with(|slot| slot.task.as_ref().unwrap().terminal.is_some()) {
+-            return Ok(());
+-        }
+-    }
+-}
+-
+-/// 从任务内核栈回到 `run_once` 的调用者。启动栈和任务内核栈都在高半区，换回启动页表后仍可访问。
+-fn return_to_caller() {
+-    let (old, caller) = SLOT.with(|slot| {
+-        let task = slot.task.as_mut().unwrap();
+-        task.running = false;
+-        (&raw mut task.context, &raw const slot.caller)
++/// 从当前任务切回 `run_mode`。调用者已登记就绪、阻塞或退出状态。
++/// 下次被选中才会从这里返回，退出任务永远不会再回来。
++fn switch_current() {
++    // 先撤掉这次时间片。重设时钟还要查调度表，不能放在下面的 with 里面。
++    crate::sleep::end_user_quantum();
++    let (old, boot) = SCHEDULER.with(|state| {
++        let slot = state.current.take().expect("有任务正在运行");
++        let task = state.slots[slot].as_mut().unwrap();
++        (&raw mut task.context, &raw const state.boot)
+     });
++    // 和只有一个任务时一样，run_once 返回后，调用者仍然用启动页表。
+     unsafe { crate::sv39::activate_boot() };
+-    // 与 run_once 里的切换方向相反。等下一次调用 run_once 时，这里才返回。
+-    unsafe { oslab_task_switch(old, caller) };
+-}
+-
+-/// 主动交还处理器，下一次 `run_once` 恢复同一内核栈后，此调用才返回。
++    // 与 run_mode 中那次切换方向相反。两个地址同样只在汇编换栈时使用。
++    unsafe { oslab_task_switch(old, boot) };
++}
++
++/// 把自己排到队尾，再切回调度器。即使只有自己，也走同一条恢复路径，重新得到处理器才返回。
+ pub fn yield_current() {
+-    // 保留任务的内核现场，不写退出结果，下一轮仍可从这次调用后继续。
+-    return_to_caller();
++    SCHEDULER.with(|state| {
++        let slot = state.current.unwrap();
++        // 先入队再换栈，否则调度器将找不到刚刚让出的任务。
++        state.task(slot).state = TaskState::Runnable;
++        state.ready.push_back(slot);
++    });
++    switch_current();
++}
++
++/// 让当前任务等待 `wait` 指定的事件。等待期间不入队，唤醒并获调度才返回。
++fn block(wait: Wait) {
++    SCHEDULER.with(|state| {
++        let slot = state.current.unwrap();
++        let task = state.task(slot);
++        // 切走会重新设定时钟。先登记原因，新的睡眠期限或输入等待才不会被漏掉。
++        task.state = TaskState::Sleeping;
++        task.wait = wait;
++    });
++    switch_current();
++}
++
++/// 让当前任务睡到 `deadline` 指定的绝对拍数。到期先回就绪队列，轮到本任务时调用才返回。
++pub fn sleep_current(deadline: u64) {
++    // 把绝对期限保存在等待原因里，设置下一次中断时可直接参与比较。
++    block(Wait::Timer(deadline));
++}
++
++/// 等待标准输入可读或前台易主。恢复后由原来的读操作核对拥有者和待取字节。
++pub fn block_input() {
++    // 登记 Input 后，下一次设置时钟就会把串口轮询也算进去。
++    block(Wait::Input);
++}
++
++impl Scheduler {
++    /// 清除阻塞任务的等待标志，并把它的槽号 `slot` 追加到队尾。调用者须确保该槽确实在等待，以免重复入队。
++    fn wake_slot(&mut self, slot: usize) {
++        let task = self.task(slot);
++        // 先移除等待原因，后续同一通知就不会再匹配。
++        task.wait = Wait::None;
++        task.state = TaskState::Runnable;
++        self.ready.push_back(slot);
++    }
++
++    /// 按任务号 `id` 和等待原因 `reason` 一起查找。只有找到并重新入队时返回真。
++    /// 再次收到同一通知时，原来的等待原因已经清空。
++    fn wake_waiter(&mut self, id: u64, reason: Wait) -> bool {
++        // 队列保存的是下标。先按不可复用的任务号核对身份，再取当前槽号。
++        let slot = self
++            .slots
++            .iter()
++            .position(|s| s.as_ref().is_some_and(|t| t.id == id && t.wait == reason));
++        if let Some(slot) = slot {
++            self.wake_slot(slot);
++        }
++        slot.is_some()
++    }
++}
++
++/// 返回是否还有任务在等待标准输入。无人等待时可停止串口轮询。
++pub fn has_input_waiters() -> bool {
++    SCHEDULER.with(|state| {
++        state
++            .slots
++            .iter()
++            // 计时睡眠无需轮询串口。
++            .any(|s| s.as_ref().is_some_and(|t| t.wait == Wait::Input))
++    })
++}
++
++/// 按任务号 `id` 叫醒仍在等标准输入的读者，成功入队时为真。前台更换时也用它唤醒旧读者。
++pub fn wake_input(id: u64) -> bool {
++    // 这里只恢复读者的就绪状态，真正取走输入字节的是恢复后的读操作。
++    SCHEDULER.with(|state| state.wake_waiter(id, Wait::Input))
++}
++
++/// 以本次中断采样的绝对拍数 `now` 为准，唤醒所有已到期的任务并返回个数。
++/// 先唤醒等得最久的，同一时刻到期就按任务号从小到大。
++pub fn wake_due(now: u64) -> usize {
++    SCHEDULER.with(|state| {
++        let mut count = 0;
++        loop {
++            // 每一轮挑出一个已到期的槽。唤醒会清除等待标志，下一轮自然略过它。
++            let next = state
++                .slots
++                .iter()
++                .enumerate()
++                .filter_map(|(s, v)| {
++                    let task = v.as_ref()?;
++                    let Wait::Timer(deadline) = task.wait else {
++                        return None;
++                    };
++                    // 三个量依次为槽号、已超过期限的拍数、任务号。
++                    crate::time::reached(now, deadline).then_some((
++                        s,
++                        now.wrapping_sub(deadline),
++                        task.id,
++                    ))
++                })
++                // 求最大值时任务号要反过来比，才能在等待同样久时选中较小的号。
++                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
++            let Some((slot, _, _)) = next else {
++                break;
++            };
++            state.wake_slot(slot);
++            count += 1;
++        }
++        count
++    })
++}
++
++/// 根据当前绝对拍数 `now` 选出等待时间最短的一项，返回其原始绝对截止拍数。
++/// 已到期按还需等 0 拍比较，没有计时睡眠则返回 `None`。
++pub fn next_sleep_deadline(now: u64) -> Option<u64> {
++    SCHEDULER.with(|state| {
++        state
++            .slots
++            .iter()
++            .filter_map(|s| {
++                let Wait::Timer(deadline) = s.as_ref()?.wait else {
++                    return None;
++                };
++                Some(deadline)
++            })
++            // 先识别已经到期的任务，避免把负的剩余时长误读为很大的无符号数。
++            .min_by_key(|deadline| {
++                if crate::time::reached(now, *deadline) {
++                    0
++                } else {
++                    deadline.wrapping_sub(now)
++                }
++            })
++    })
+ }
+ 
+ /// 结束当前任务，`status` 是系统调用从 a0 取出的低八位退出码，原因为 1。不再返回用户程序。
+@@ -258,71 +586,26 @@
+ /// 将 `status` 留给 `join`，`reason` 区分正常退出和任务异常。
+ /// 永久交出处理器。此处还在任务栈上，回收工作留给换栈后的调用者。
+ fn exit(status: i32, reason: u32) -> ! {
+-    SLOT.with(|slot| {
+-        // 先留下结果。返回调用者之后，run_once 会拒绝再次调度有终态的任务。
+-        slot.task.as_mut().unwrap().terminal = Some((status, reason));
++    let id = current_id().unwrap();
++    SCHEDULER.with(|state| {
++        let slot = state.current.unwrap();
++        let task = state.task(slot);
++        // 把状态和原因留在任务表中。此后即使任务还占着槽也不再运行。
++        task.terminal = Some((status, if reason == 1 { 1 } else { 2 }));
++        task.state = TaskState::Exited;
++        task.wait = Wait::None;
+     });
+-    return_to_caller();
+-    unreachable!("退出的任务不能再次运行")
++    // 交还前台时可能要唤醒另一个任务，回调之前必须把调度表还回去。
++    crate::stdio::on_task_exit(id);
++    switch_current();
++    unreachable!("退出任务不能再被调度")
+ }
+ 
+ /// 首次从新任务预设的 `ra` 进入。把内核栈顶交给 `sscratch`，汇编使用入口和用户栈完成 `sret`，不返回。
+ extern "C" fn task_entry() -> ! {
+-    let (pc, sp) = with_current_program(|p| (p.entry, p.initial_sp));
+-    // 读取内核栈指针供下一次陷入建帧。用户 sp 来自装载结果，无参任务的 argc 固定为 0。
++    let (pc, sp, argc) = with_current_program(|p| (p.entry, p.initial_sp, p.argc));
++    // 读取当前内核栈指针，下一次用户陷入从这里建帧。用户 sp 来自 ELF 装载结果。
+     let kernel_sp: usize;
+     unsafe { asm!("mv {}, sp", out(reg) kernel_sp, options(nostack)) };
+-    unsafe { oslab_task_enter(pc, sp, kernel_sp, 0) }
+-}
+-
+-/// 等待任务 `id` 并回收它，成功返回状态和原因。可以在创建后直接等待，会先运行尚未退出的程序。
+-/// 未知或已回收的编号报 `NotJoinable`，无法继续运行时将调度错误交给调用者。
+-pub fn join(id: u64) -> Result<(i32, u32), Error> {
+-    // 先核对编号，防止用已回收任务的旧号意外启动新程序。
+-    let finished = SLOT.with(|slot| {
+-        let task = slot
+-            .task
+-            .as_ref()
+-            .filter(|t| t.id == id)
+-            .ok_or(Error::NotJoinable)?;
+-        Ok(task.terminal.is_some())
+-    })?;
+-    if !finished {
+-        run()?;
+-    }
+-    // 取走整个任务，留下空槽和递增后的编号。此时已经切回内核页表。
+-    let task = SLOT.with(|slot| slot.task.take().unwrap());
+-    task.program.release().expect("换回内核页表后回收用户空间");
+-    // 已经回到调用者的栈，现在可以清掉旧的内核栈。
+-    unsafe { stack_base().write_bytes(0, STACK_SIZE) };
+-    Ok(task.terminal.unwrap())
+-}
+-
+-/// 把用户地址 `address` 起的 `count` 字节写到标准输出或标准错误，`fd` 分别为 1 或 2。
+-/// 成功返回字节数。描述符无效返回 `EBADF`，读取用户内存失败返回对应正错误号。
+-pub fn write(fd: usize, address: usize, count: usize) -> Result<usize, i64> {
+-    if fd != 1 && fd != 2 {
+-        return Err(crate::abi::EBADF);
+-    }
+-    with_current_space(|space| {
+-        // 先核对完整源区间。后一页无效时，前一页的内容也不能先发出去。
+-        crate::user_copy::validate(
+-            space,
+-            address,
+-            count,
+-            crate::user_copy::Direction::ReadFromUser,
+-        )
+-        .map_err(crate::user_copy::Error::errno)?;
+-        // 用固定容量的内核数组分批中转，最后一批可能不足 128 字节。
+-        let mut buffer = [0u8; 128];
+-        let mut done = 0;
+-        while done < count {
+-            let n = (count - done).min(buffer.len());
+-            crate::user_copy::copy_in(space, address + done, &mut buffer[..n])
+-                .map_err(crate::user_copy::Error::errno)?;
+-            crate::uart::write(&buffer[..n]);
+-            done += n;
+-        }
+-        Ok(count)
+-    })
+-}
++    unsafe { oslab_task_enter(pc, sp, kernel_sp, argc) }
++}
+--- lab6/src/time.rs
++++ lab7/src/time.rs
+@@ -1,4 +1,67 @@
+-//! 固件接收的是 time 计数器的目标值。
++//! 把用户说的“还要睡多久”换成固件能用的“到哪一拍叫醒我”。
++
++use core::arch::asm;
++
++/// 每秒纳秒数。用户请求里的纳秒分量必须小于这个值。
++const NANOS_PER_SECOND: u64 = 1_000_000_000;
++/// 64 位计数器一整圈的一半，单位为拍。两个时刻至少相差这么多时，不能仅靠无符号差判断先后。
++const HALF_RANGE: u64 = 1u64 << 63;
++/// 平台给出的 `time` 计数器频率。本机每秒一千万拍，每拍 100 纳秒。
++const TICKS_PER_SECOND: u64 = crate::platform::TIMEBASE_FREQUENCY_HZ;
++
++/// 返回当前 `time` 硬件计数器的 64 位绝对拍数，用作计算期限的起点。
++pub fn now() -> u64 {
++    let ticks: u64;
++    // 直接读取计数寄存器。关闭中断时它也会继续计时。
++    unsafe { asm!("csrr {out}, time", out = out(reg) ticks, options(nomem, nostack)) };
++    ticks
++}
++
++/// 从绝对拍数 `current` 起再等待 `seconds` 秒加 `nanoseconds` 纳秒，返回绝对截止拍数。
++/// 纳秒分量达到一秒、运算溢出或时长达到半个计数周期时返回 `None`。
++pub fn absolute_deadline(current: u64, seconds: u64, nanoseconds: u32) -> Option<u64> {
++    if u64::from(nanoseconds) >= NANOS_PER_SECOND {
++        return None;
++    }
++    // 整秒和纳秒分开换算。小数拍向上取整，哪怕只多一纳秒也要多等一拍。
++    let fraction = u64::from(nanoseconds)
++        .checked_mul(TICKS_PER_SECOND)?
++        .div_ceil(NANOS_PER_SECOND);
++    let duration = seconds
++        .checked_mul(TICKS_PER_SECOND)?
++        .checked_add(fraction)?;
++    // 只有时长小于半圈，reached 才能通过差值判断先后。最后一步也拒绝绝对值回绕。
++    if duration >= HALF_RANGE {
++        return None;
++    }
++    current.checked_add(duration)
++}
++
++/// 比较相差不到半个计数周期的绝对拍数。`current` 已到或超过 `deadline` 时为真。
++/// 若还差一拍，无符号差回绕为 `u64::MAX`，落在半圈外。
++pub fn reached(current: u64, deadline: u64) -> bool {
++    // wrapping_sub 明确使用模 2 的 64 次方的差，比较未来时刻也不会因下溢而中止。
++    current.wrapping_sub(deadline) < HALF_RANGE
++}
++
++/// 从 `events` 给出的时间片、睡眠和串口期限中选出最近的绝对拍数。
++/// 以 `current` 为准，到期项返回当前拍数，三者都缺席返回 `u64::MAX`。
++pub fn next_deadline(current: u64, events: [Option<u64>; 3]) -> u64 {
++    events
++        .into_iter()
++        // 跳过 None，先把已到期的候选统一折算为现在，确保它们都排在未来事件前面。
++        .flatten()
++        .map(|deadline| {
++            if reached(current, deadline) {
++                current
++            } else {
++                deadline
++            }
++        })
++        // 以距离当前还差的拍数为键，保留对应的绝对时刻。
++        .min_by_key(|deadline| deadline.wrapping_sub(current))
++        .unwrap_or(u64::MAX)
++}
+ 
+ /// 请求固件在计数器到达 `absolute_ticks` 时触发中断，传最大值可撤销当前预约。
+ /// 成功返回 `Ok(())`，失败返回固件的原始错误值。
+--- lab6/src/trap.S
++++ lab7/src/trap.S
+@@ -61,6 +61,9 @@
+     mv tp, zero
+     mv a0, sp
+     call oslab_trap_dispatch
++    /* 前一次调用可改写 a0。再次传入帧地址，在恢复寄存器前处理待执行的调度。 */
++    mv a0, sp
++    call oslab_pre_user_return
+ 
+     /* 系统调用可能改过 a0、sepc，结束执行还可能把整帧换成内核现场。 */
+     ld t0, 256(sp)
+--- lab6/src/trap.rs
++++ lab7/src/trap.rs
+@@ -58,15 +58,13 @@
+     }
+     // 第二个数是 SPP。为 0 表示陷入前在 U 态。
+     match (frame.scause, frame.sstatus & 0x100) {
++        // 最高位标明中断，编号 5 表示 S 态时钟。调度器空闲等待时也可被它唤醒。
++        (cause, _) if cause == ((1usize << 63) | 5) => crate::sleep::timer(),
+         (8, 0) => crate::syscall::dispatch(frame),
+         // 最高位为零且来自用户态。保留原因码的低八位，交给 join 区分不同异常。
+         (cause, 0) if cause & (1usize << 63) == 0 => {
+             crate::diagnostic::report(frame);
+             crate::task::exit_current_with_task_trap(128 + (cause & 255) as i32)
+-        }
+-        // 最高位标明中断，编号 5 表示 S 态时钟。这里先清除它。
+-        (cause, _) if cause == ((1usize << 63) | 5) => {
+-            crate::time::set_absolute(u64::MAX).expect("停止这一次时钟中断");
+         }
+         _ => {
+             crate::diagnostic::report(frame);
+@@ -74,3 +72,12 @@
+         }
+     }
+ }
++
++/// 汇编恢复 `frame` 前检查是否需要轮换任务。同步执行的用户程序有自己的返回路径，不参加轮转。
++#[unsafe(no_mangle)]
++extern "C" fn oslab_pre_user_return(frame: &mut TrapFrame) {
++    // 同步调用已改写过的帧可能正准备回到内核的 ret。
++    if !crate::user_entry::running() {
++        crate::sleep::before_user_return(frame);
++    }
++}
+--- lab6/src/user_entry.rs
++++ lab7/src/user_entry.rs
+@@ -43,6 +43,12 @@
+ };
+ /// 保存区和陷阱栈的占用标记。进入用户态前置位，恢复调用者并写好结果才清除。
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
++
++/// 返回同步执行是否仍在占用保存区。被调度的任务另有自己的栈，不通过这里参与轮转。
++pub fn running() -> bool {
++    // 只读取占用标志来决定返回路径。此处不取得保存区的所有权。
++    ACTIVE.load(Ordering::Relaxed)
++}
+ 
+ global_asm!(include_str!("raw_user.S"));
+ 

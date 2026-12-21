@@ -1,0 +1,391 @@
+--- lab9-mount/src/main.c
++++ lab9/src/main.c
+@@ -1,36 +1,10 @@
+ /** @file
+- * @brief 先在内核里找到 cat 的前四个字节，再试 26 次换根。
++ * @brief 挂载一次内存盘，让前一个程序留下文件，再让 cat 读回来。
+  */
+ 
+ #include "kernel.h"
+ #include <pages-c.h>
+-
+-/** @brief 内存盘有效内容的首地址和尾后地址。二者之差不包括整块预留区的余量。 */
+-extern uint8_t __ramdisk_start[], __ramdisk_used_end[];
+-
+-/** @brief 按链接脚本记录的有效字节数挂载本次启动的课程内存盘。
+- * @return 成功为 0。边界颠倒或镜像格式非法返回 -22。
+- */
+-static int32_t mount_course(void) {
+-    uintptr_t start = (uintptr_t)__ramdisk_start;
+-    uintptr_t end = (uintptr_t)__ramdisk_used_end;
+-    /* 先比较再做无符号减法，避免颠倒的边界变成巨大长度。 */
+-    if (end < start) return -22;
+-    return oslab_minifs_mount(__ramdisk_start, end - start);
+-}
+-
+-/** @brief 用文件名的三个字节查目录，打印返回值和文件长度，若足够长再读四字节 ELF 标识。 */
+-static void show_cat(void) {
+-    const uint8_t *p = NULL;
+-    uint64_t n = 0;
+-    int32_t rc = oslab_minifs_lookup((const uint8_t *)"cat", 3,
+-                                      &p, &n);
+-    oslab_printf("cat lookup=%d bytes=%u\n", rc, (unsigned)n);
+-    /* 只有查找成功、地址有效且长度足够，才能在卸载前借读四个字节。 */
+-    if (rc == 0 && p && n >= 4)
+-        oslab_printf("%x %x %x %x\n", (unsigned)p[0],
+-                     (unsigned)p[1], (unsigned)p[2], (unsigned)p[3]);
+-}
++#include <kernel-c.h>
+ 
+ /** @brief 按内存顺序把一段字节送到串口。
+  * @param bytes 至少有 length 字节可读的缓冲区，遇到零字节仍继续。
+@@ -90,23 +64,26 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 借用课程内存盘，查出 cat 的前四个字节，再单独测试挂载和换根。 */
++/** @brief 在一次挂载中让两个任务先写后读，再分别运行基础文件操作与选做检查。 */
+ _Noreturn void oslab_main(void) {
+-    /* 这一步只从内核查目录。查到的指针借自镜像，必须在卸载前读完。 */
++    /* 试跑函数负责装入程序。两次任务共享的文件来自同一片内存，不能在中间换根。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+-    /* 维持这一阶段沿用的时钟设置，挂载本身不启动用户任务。 */
++    /* 下面的任务可以因时钟中断暂时离开处理器。 */
+     timer_start();
+-    int32_t rc = mount_course();
+-    oslab_printf("mount=%d\n", rc);
+-    if (rc == 0) {
+-        show_cat();
+-        rc = oslab_minifs_unmount();
+-        oslab_printf("unmount=%d\n", rc);
+-    }
+-    if (rc != 0)
+-        kernel_fail("检查挂载或卸载的返回值");
+-    oslab_judge_lab_9_group_mount_testcase();
++    /** @brief 内存盘有效内容的首地址和尾后地址。二者之差不包括整块预留区的余量。 */
++    extern uint8_t __ramdisk_start[], __ramdisk_used_end[];
++    size_t length = (uintptr_t)__ramdisk_used_end - (uintptr_t)__ramdisk_start;
++    if (oslab_minifs_mount(__ramdisk_start, length))
++        kernel_fail("无法挂载随包镜像");
++    /* files 删除后又重建 notes。同一次挂载里，cat 应该读到重建后的内容。 */
++    int failed = teaching_run("files") || teaching_run("cat-notes");
++    /* 先卸载课程镜像，接下来的用例会挂载各自的小镜像。 */
++    if (oslab_minifs_unmount() || failed)
++        kernel_fail("检查文件内容和卸载结果");
++    oslab_judge_lab_9_testcase();
++    /* 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。 */
++    oslab_judge_lab_9_group_extensions_testcase();
+     kernel_shutdown();
+ }
+--- lab9-mount/src/minifs.c
++++ lab9/src/minifs.c
+@@ -1,8 +1,9 @@
+ /** @file
+- * @brief 先校验整张镜像。换根时还要保证失败后能从旧镜像读到原文件。
+- */
+-
+-#include "kernel.h"
++ * @brief MiniFS 的每个文件都占一个固定的数据槽。删除 notes 只清空目录项的前 56 字节。
++ * 别人再来创建文件，仍然要靠最后 8 字节找到这块空间。
++ */
++
++#include "services.h"
+ 
+ /** @brief 镜像头的字节数。读取任一头字段前，先确认镜像至少有这么长。 */
+ #define HEADER OSLAB_MINIFS_HEADER_SIZE
+@@ -60,6 +61,17 @@
+ static uint64_t le64(const uint8_t *p) {
+     /* 小端字段的高半部从 p + 4 开始，先转成 64 位再移到高半部。 */
+     return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
++}
++
++/**
++ * @brief 按小端序更新镜像中的 32 位字段，无需地址对齐。
++ * @param p 字段起点，须能连续写入 4 字节。
++ * @param n 已确认可用 32 位表示的新值。
++ */
++static void put32(uint8_t *p, uint32_t n) {
++    /* 每次移走已经写出的低位，再截取接下来的八位。 */
++    for (unsigned i = 0; i < 4; i++)
++        p[i] = (uint8_t)(n >> (8 * i));
+ }
+ 
+ /**
+@@ -192,27 +204,20 @@
+ }
+ 
+ /**
+- * @brief 校验名称并在当前根中定位已用项。
+- * @param name 内核中可读的原始名称字节。
+- * @param n 名称的字节数，不含终止符。
+- * @param out 成功时写入从零开始的槽号，失败时保持原值。
+- * @return 找到返回 0，名称非法返回 -EINVAL，未挂载或未找到返回 -ENOENT。
+- */
+-static int find(const uint8_t *name, size_t n, size_t *out) {
+-    if (!valid_name(name, n))
+-        return -OSLAB_EINVAL;
+-    if (!root.image)
+-        return -OSLAB_ENOENT;
+-    /* 先比较状态和名称长度，再按实际长度比较，避免把 cat 和 cat-notes 当成同名。 */
++ * @brief 在当前根中逐槽寻找同名的已用项。
++ * @param name 已校验过的内核名称字节。
++ * @param n 有效名称长度，单位为字节。
++ * @return 返回镜像内的项指针，未挂载或没有匹配项返回 NULL。
++ */
++static uint8_t *find(const uint8_t *name, size_t n) {
++    /* 未挂载时 count 为 0。只在名称等长时比较内容，避免把 cat 当作 cat-notes。 */
+     for (size_t i = 0; i < root.count; i++) {
+         uint8_t *e = entry(i);
+         if (e[0] == OSLAB_MINIFS_ENTRY_STATE_USED && e[1] == n &&
+-            !memcmp(e + FILE_NAME, name, n)) {
+-            *out = i;
+-            return 0;
+-        }
+-    }
+-    return -OSLAB_ENOENT;
++            !memcmp(e + FILE_NAME, name, n))
++            return e;
++    }
++    return NULL;
+ }
+ 
+ /**
+@@ -230,16 +235,189 @@
+         return -OSLAB_EINVAL;
+     *out = NULL;
+     *bytes = 0;
+-    if (!name || !n || n > NAME)
+-        return -OSLAB_EINVAL;
+-    /* find 会检查字符和挂载状态。只有查到有效槽号，才能计算文件项的位置。 */
+-    size_t i;
+-    int rc = find(name, n, &i);
+-    if (rc)
+-        return rc;
+-    uint8_t *e = entry(i);
++    if (!name || !valid_name(name, n))
++        return -OSLAB_EINVAL;
++    uint8_t *e = find(name, n);
++    if (!e)
++        return -OSLAB_ENOENT;
+     /* 槽内可能还有文件缩短前的旧数据，只借出当前长度覆盖的那一段。 */
+     *out = root.image + le32(e + SLOT_OFFSET);
+     *bytes = le32(e + FILE_LENGTH);
+     return 0;
+ }
++
++/**
++ * @brief 按显式长度取出并校验一个用户文件名。改名的两个名称都走这里。
++ * @param space 当前任务的用户地址空间。
++ * @param address 用户提供的名称首地址，可跨页。
++ * @param n 有效字节数，不含终止符。
++ * @param name 内核暂存区，成功后只有前 n 字节可作名称使用。
++ * @return 成功返回 0，空名或非法字符返回 -EINVAL，过长返回 -ENAMETOOLONG，地址错误沿用复制结果。
++ */
++static int copy_name(Space *space, uint64_t address, size_t n, uint8_t name[NAME]) {
++    if (!n)
++        return -OSLAB_EINVAL;
++    if (n > NAME)
++        return -OSLAB_ENAMETOOLONG;
++    /* 先限制长度，保证固定数组装得下。内容进入内核后再按同一份副本判断字符。 */
++    int rc = user_copy_in(space, name, address, n);
++    if (rc)
++        return rc;
++    return valid_name(name, n) ? 0 : -OSLAB_EINVAL;
++}
++
++/**
++ * @brief 只改名称及名称长度，保留文件长度、数据槽的位置和容量。
++ * @param e 已定位的可写文件项。
++ * @param name 与文件项不重叠的合法新名称。
++ * @param n 新名称有效字节数，最多 NAME 字节。
++ */
++static void set_name(uint8_t *e, const uint8_t *name, size_t n) {
++    e[1] = (uint8_t)n;
++    memcpy(e + FILE_NAME, name, n);
++    /* 短名替换长名时抹掉旧后缀，否则下次挂载会发现非零填充。 */
++    memset(e + FILE_NAME + n, 0, NAME - n);
++}
++
++/**
++ * @brief 改名时只改源文件项。两个名字都已校验，所有可能失败的检查都在写入前完成。
++ * @param old_name 内核中的原名。
++ * @param old_n 原名字节数。
++ * @param new_name 内核中的目标名称。
++ * @param new_n 目标名称字节数。
++ * @return 成功或原名与新名相同返回 0，缺少源文件返回 -ENOENT，目标被其他文件占用返回 -EEXIST。
++ */
++static int rename_file(const uint8_t *old_name, size_t old_n, const uint8_t *new_name, size_t new_n) {
++    uint8_t *source = find(old_name, old_n);
++    if (!source)
++        return -OSLAB_ENOENT;
++    uint8_t *target = find(new_name, new_n);
++    /* 源项本身也会匹配同名查询，要在报告目标冲突前单独处理。 */
++    if (target == source)
++        return 0;
++    if (target)
++        return -OSLAB_EEXIST;
++    set_name(source, new_name, new_n);
++    return 0;
++}
++
++/**
++ * @brief 按用户 ABI 生成一条 56 字节文件信息，隐藏镜像地址和槽容量。
++ * @param space 当前任务的用户地址空间。
++ * @param out 用户输出区首地址，可跨页。
++ * @param e 已用文件项的内核地址。
++ * @return 完整写入返回 0，地址回绕返回 -EOVERFLOW，不可写返回 -EFAULT。
++ */
++static int copy_info(Space *space, uint64_t out, const uint8_t *e) {
++    /* 指定初始化器将其余字段清零，复制短名称时不会把内核栈的旧字节交给用户。 */
++    struct oslab_file_info info = {
++        .name_length = e[1],
++        .file_length = le32(e + FILE_LENGTH),
++    };
++    memcpy(info.name, e + FILE_NAME, info.name_length);
++    /* 沿用用户复制的错误码。末地址回绕是 -75，页不可写是 -14。 */
++    return user_copy_out(space, out, &info, sizeof(info));
++}
++
++/**
++ * @brief 从起始槽向后枚举，遇到第一个已用项就返回，空槽仍占编号。
++ * @param space 当前任务的用户地址空间。
++ * @param cursor 从 0 开始的槽号，等于项数表示已经到末尾。
++ * @param out 接收文件信息的用户地址，没有下一项时不访问。
++ * @return 找到返回下次应传的槽号，到末尾返回 0，游标越界返回 -EINVAL，写出失败返回复制错误。
++ */
++static int64_t next_file(Space *space, size_t cursor, uint64_t out) {
++    if (cursor > root.count)
++        return -OSLAB_EINVAL;
++    for (size_t i = cursor; i < root.count; i++) {
++        uint8_t *e = entry(i);
++        if (e[0] == OSLAB_MINIFS_ENTRY_STATE_USED) {
++            /* 用 i + 1 越过这一项，也给“已到末尾”保留返回值 0。写出失败时调用者可用原游标重试。 */
++            int rc = copy_info(space, out, e);
++            return rc ? rc : (int64_t)(i + 1);
++        }
++    }
++    return 0;
++}
++
++/**
++ * @brief 解释文件系统调用参数，所有读写都以完整文件为单位。
++ * @param f 当前任务的陷阱帧。a7 是调用号，a0、a1 通常给名称地址和字节数，a2、a3 随调用解释。
++ * @return 读返回实际字节数，枚举返回下一槽号或 0，其余成功返回 0。失败返回负错误码。
++ */
++int64_t minifs_syscall(struct trap_frame *f) {
++    Space *space = task_current_space();
++    if (!space)
++        return -OSLAB_EFAULT;
++    if (!root.image)
++        return -OSLAB_ENOENT;
++    /* 枚举使用槽号和结果地址，无需把 a0 当作名称指针读取。 */
++    if (f->x[17] == OSLAB_SYS_FILE_NEXT)
++        return next_file(space, f->x[10], f->x[11]);
++
++    size_t n = f->x[11];
++    uint8_t name[NAME];
++    int rc = copy_name(space, f->x[10], n, name);
++    if (rc)
++        return rc;
++    /* 改名时 a2、a3 指定第二个名称。两个名字都合法后再检查源文件是否存在。 */
++    if (f->x[17] == OSLAB_SYS_FILE_RENAME) {
++        uint8_t new_name[NAME];
++        size_t new_n = f->x[13];
++        rc = copy_name(space, f->x[12], new_n, new_name);
++        return rc ? rc : rename_file(name, n, new_name, new_n);
++    }
++
++    uint8_t *e = find(name, n);
++    if (f->x[17] == OSLAB_SYS_FILE_CREATE) {
++        if (e)
++            return -OSLAB_EEXIST;
++        /* 大文件也有自己的槽。即使空着，也只能挑容量与头中 slot_size 相同的槽。 */
++        for (size_t i = 0; i < root.count; i++) {
++            e = entry(i);
++            if (e[0] == OSLAB_MINIFS_ENTRY_STATE_FREE && le32(e + SLOT_CAPACITY) == root.ordinary) {
++                /* 空项的文件长度已是 0，写入状态和名称即可。原有槽内容不会作为新文件数据读出。 */
++                e[0] = OSLAB_MINIFS_ENTRY_STATE_USED;
++                set_name(e, name, n);
++                return 0;
++            }
++        }
++        return -OSLAB_ENOSPC;
++    }
++    if (!e)
++        return -OSLAB_ENOENT;
++    /* 查询信息只需目录项，a2 指向输出记录，不必访问数据槽。 */
++    if (f->x[17] == OSLAB_SYS_FILE_STAT)
++        return copy_info(space, f->x[12], e);
++
++    uint8_t *contents = root.image + le32(e + SLOT_OFFSET);
++    size_t length = le32(e + FILE_LENGTH), extent = f->x[13];
++    switch (f->x[17]) {
++    case OSLAB_SYS_FILE_DELETE:
++        /* 保留槽的位置和容量。重新创建同名文件时，初始长度是 0。 */
++        memset(e, 0, SLOT_OFFSET);
++        return 0;
++    /* 读时 a3 是目的容量。只写入实际文件长度，读空文件时不访问 a2。 */
++    case OSLAB_SYS_FILE_READ:
++        if (extent < length)
++            return -OSLAB_EMSGSIZE;
++        rc = user_copy_out(space, f->x[12], contents, length);
++        return rc ? rc : (int64_t)length;
++    /* 写时 a3 是新长度。允许写 0 字节截短文件，不能借用相邻槽的空间。 */
++    case OSLAB_SYS_FILE_WRITE:
++        if (extent > le32(e + SLOT_CAPACITY))
++            return -OSLAB_EFBIG;
++        /* 如果后一页不能读，文件的前半段也要保持原样。先检查全部源页，再动手复制。 */
++        rc = user_validate(space, f->x[12], extent, false);
++        if (rc)
++            return rc;
++        /* 验证与复制之间没有调度点。若映射此时改变，说明内核破坏了此前的保证。 */
++        if (user_copy_in(space, contents, f->x[12], extent))
++            kernel_fail("写文件时源页面的映射发生了变化");
++        /* 复制完毕才改长度。短文件覆盖长文件时，从此只能读到新的末尾。 */
++        put32(e + FILE_LENGTH, (uint32_t)extent);
++        return 0;
++    default:
++        return -OSLAB_ENOSYS;
++    }
++}
+--- lab9-mount/src/services.h
++++ lab9/src/services.h
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 串口和队列各自解释系统调用参数。任务退出时，队列还要清理等待关系。
++ * @brief 文件和队列各自解释系统调用参数。任务退出时，队列还要清理等待关系。
+  */
+ 
+ #ifndef REFERENCE_SERVICES_H
+@@ -38,4 +38,11 @@
+  * @return 成功返回实际读取的 1 字节或零长度请求的 0，身份、描述符或地址无效时返回负错误码。
+  */
+ int64_t read_input(uint64_t fd, uint64_t address, size_t count);
++
++/**
++ * @brief 按当前任务的文件系统调用访问已挂载的 MiniFS 镜像。
++ * @param frame 保存调用号 a7 和参数 a0 到 a3，枚举传槽号，其他操作按名称定位文件。
++ * @return 读返回文件字节数，枚举返回下一位置或 0，其余操作成功返回 0。失败返回负错误码。
++ */
++int64_t minifs_syscall(struct trap_frame *frame);
+ #endif
+--- lab9-mount/src/trap.c
++++ lab9/src/trap.c
+@@ -83,6 +83,15 @@
+     case OSLAB_SYS_WRITE:
+         result = write_output(frame->x[10], frame->x[11], frame->x[12]);
+         break;
++    case OSLAB_SYS_FILE_CREATE:
++    case OSLAB_SYS_FILE_DELETE:
++    case OSLAB_SYS_FILE_READ:
++    case OSLAB_SYS_FILE_WRITE:
++    case OSLAB_SYS_FILE_NEXT:
++    case OSLAB_SYS_FILE_STAT:
++    case OSLAB_SYS_FILE_RENAME:
++        result = minifs_syscall(frame);
++        break;
+     /* 同一类调用把整帧交给相应模块，仍由 a7 区分具体操作。 */
+     case OSLAB_SYS_MQ_CREATE:
+     case OSLAB_SYS_MQ_SEND:

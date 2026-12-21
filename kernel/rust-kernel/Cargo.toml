@@ -1,0 +1,34 @@
+# Rust 框架作为 no_std 静态库构建，再与本工程启动汇编及固定课程对象链接。
+# 这里列的是已提供基础库/驱动依赖，不预设学生的内核模块如何组织。
+[package]
+name = "oslab-rust-kernel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+autobins = false
+# 唯一学生入口源文件是 src/main.rs；不构建依赖宿主标准库的测试可执行程序。
+[lib]
+path = "src/main.rs"
+crate-type = ["staticlib"]
+test = false
+doctest = false
+# 所有依赖取自本工程 lib，保证独立移动时无需借用另一语言框架源码。
+[dependencies]
+oslab_abi = { path = "lib/abi" }
+oslab-sbi = { path = "lib/sbi" }
+oslab-runtime = { path = "lib/runtime" }
+# 安装 Rust 全局分配器与 OOM 处理入口；启动汇编会先初始化同一固定堆。
+oslab-kernel-heap = { path = "lib/heap", features = ["install-global", "install-oom-handler"] }
+oslab-console = { path = "lib/console" }
+# 设备映射和 DMA 回调由内核实现。lib/virtio/kernel_hal.rs 可以复用这套回调。
+oslab-virtio-gpu = { path = "lib/virtio/gpu" }
+oslab-virtio-input = { path = "lib/virtio/input" }
+# 内核可以直接使用上游的 MMIO transport 和 Hal 类型。
+virtio-drivers = { path = "lib/virtio/vendor/virtio-drivers", default-features = false, features = ["alloc"] }
+# 内核不能使用宿主 unwinding；panic=abort 的真正诊断由工程 panic handler 决定。
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = false
+opt-level = 2
+debug = 1

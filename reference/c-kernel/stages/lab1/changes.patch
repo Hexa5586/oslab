@@ -1,0 +1,118 @@
+--- /dev/null
++++ lab1/src/kernel.h
+@@ -0,0 +1,37 @@
++/** @file
++ * @brief 把字节交给串口，把关机请求交给固件。
++ */
++
++#ifndef REFERENCE_KERNEL_H
++/** @brief 同一编译单元只需一份内核公共声明和内联函数定义。 */
++#define REFERENCE_KERNEL_H
++
++#include <oslab/framework.h>
++#include <oslab/judge.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdbool.h>
++
++/** @brief 关闭当前 hart 的 S 态中断，保留 sstatus 中的其他位。 */
++static inline void irq_off(void) {
++    /* 立即数 2 只选中第 1 位 SIE，sie 寄存器里各中断源的使能位仍保留。 */
++    __asm__ volatile("csrci sstatus, 2" ::: "memory");
++}
++
++/** @brief 关中断，等串口发完最后一位，再请求固件关机。固件若返回就留在等待循环。 */
++_Noreturn void kernel_shutdown(void);
++
++/**
++ * @brief 把内核无法继续运行的原因写到串口并关机，调用后不会返回。
++ * @param message 以零结尾的内核字符串，在输出完成前须保持可读。
++ */
++_Noreturn void kernel_fail(const char *message);
++
++/**
++ * @brief 按长度输出一段内核数据，允许其中包含零字节。
++ * @param bytes 可供内核读取的缓冲区。
++ * @param length 要发送的字节数。
++ */
++void uart_write(const void *bytes, size_t length);
++
++#endif
+--- lab0/src/main.c
++++ lab1/src/main.c
+@@ -1,13 +1,70 @@
+ /** @file
+- * @brief 启动记录打印完后，我们在内核入口请求关机。
++ * @brief 收、发和排空串口，只需要看同一个寄存器里的三个位。
+  */
+ 
+-#include <oslab/framework.h>
++#include "kernel.h"
+ 
+-/** @brief 启动汇编的最后一条日志打印完，立即请求固件正常关机。 */
+-_Noreturn void oslab_main(void) {
+-    /* 两个零分别选择关机和正常原因。只有请求未生效才会继续执行下面的停机路径。 */
++/** @brief 按内存顺序把一段字节送到串口。
++ * @param bytes 至少有 length 字节可读的缓冲区，遇到零字节仍继续。
++ * @param length 要发送的字节数，传 0 时不读取缓冲区。
++ */
++void uart_write(const void *bytes, size_t length) {
++    /* 用字节指针前进，循环次数由长度决定，内容无需以零结尾。 */
++    const uint8_t *p = bytes;
++    for (size_t i = 0; i < length; i++)
++        oslab_uart_put(p[i]);
++}
++
++/** @brief 轮询发送保持寄存器，有位置后放入一个字节。
++ * @param byte 原样写给设备的 8 位值。返回时线路上可能仍在发送前一个字节。
++ */
++void oslab_uart_put(uint8_t byte) {
++    volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)OSLAB_UART0_BASE;
++    /* 偏移 5 是线路状态寄存器。第 5 位为 1，允许再写一个字节。 */
++    while ((uart[5] & 0x20) == 0)
++        __asm__ volatile("nop");
++    uart[0] = byte;
++}
++
++/** @brief 查询一次线路状态，有数据才读接收寄存器。
++ * @return 取出的字节值为 0 至 255。没有新字节时返回 -1，不在这里等待。
++ */
++int32_t oslab_uart_try_get(void) {
++    volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)OSLAB_UART0_BASE;
++    /* 第 0 位为 1 才读偏移 0。读一次就取走一个字节。 */
++    return (uart[5] & 1) != 0 ? (int32_t)uart[0] : -1;
++}
++
++/** @brief 阻塞到保持寄存器和移位寄存器都空。最后几位抵达线路之前不能请求关机。 */
++void oslab_uart_flush(void) {
++    volatile uint8_t *uart = (volatile uint8_t *)(uintptr_t)OSLAB_UART0_BASE;
++    /* 线路状态第 6 位表示最后一个字节已经送完，单看第 5 位会提前返回。 */
++    while ((uart[5] & 0x40) == 0)
++        __asm__ volatile("nop");
++}
++
++/** @brief 关中断，等串口排空，再请求固件正常关机。即使固件意外返回也不再执行实验代码。 */
++_Noreturn void kernel_shutdown(void) {
++    /* 停止接收新的中断，防止刚刚排空串口又有中断处理函数输出。 */
++    irq_off();
++    oslab_uart_flush();
+     (void)oslab_sbi_system_reset(0, 0);
+     for (;;)
+         __asm__ volatile("wfi");
+ }
++
++/** @brief 打印不可恢复的错误并关机。
++ * @param message 以零结尾的原因说明，打印结束前必须一直可读。
++ */
++_Noreturn void kernel_fail(const char *message) {
++    /* 把原因放在关机前打印，kernel_shutdown 会等这行文字全部送完。 */
++    oslab_printf("[C阶段参考] 内核错误：%s\n", message);
++    kernel_shutdown();
++}
++
++/** @brief 用串口的收发与排空操作完成第一次整组测试，然后关机。 */
++_Noreturn void oslab_main(void) {
++    /* 测试会主动提供输入。先调用它，再排空线路，避免最后一行还在串口里就断电。 */
++    oslab_judge_lab_1_testcase();
++    kernel_shutdown();
++}

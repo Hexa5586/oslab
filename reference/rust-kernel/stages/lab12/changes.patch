@@ -1,0 +1,785 @@
+--- /dev/null
++++ lab12/src/devices.rs
+@@ -0,0 +1,80 @@
++//! 固定平台有八个 Virtio 窗口。映射顺序由地址决定，设备类型到运行时再读。
++use core::arch::asm;
++use crate::runtime::KernelCell;
++
++/// 内核高地址别名和物理地址之间的字节差，用来还原静态页表所在的物理页。
++const OFFSET: usize = 0xffff_ffbf_8000_0000;
++/// 第一个设备窗口的内核虚拟地址。驱动在这里读写寄存器。
++const WINDOW: usize = 0xffff_ffc0_8000_0000;
++/// 总线上第一个 Virtio 窗口的物理起点。相邻窗口相隔 4096 字节。
++const FIRST: usize = 0x1000_1000;
++/// QEMU 预留的窗口数，包含没有接入设备的空窗口。
++const COUNT: usize = 8;
++/// 取虚拟地址第 38 至 30 位，得到根项下标 258。其余两级从下标 0 开始。
++const ROOT_SLOT: usize = (WINDOW >> 30) & 0x1ff;
++
++/// Sv39 的一张页表。512 个八字节项正好占一页，页号编码要求起点按 4096 字节对齐。
++#[repr(align(4096))]
++struct Table([usize; 512]);
++
++/// 中间级页表。第 0 项连接叶表，其他区域保持无效。只在单核启动时写入。
++static mut L1: Table = Table([0; 512]);
++/// 最下一级的叶表，前八项逐页映射总线。两张表都静态分配，不占普通页池。
++static mut L0: Table = Table([0; 512]);
++/// 写好根项并刷新地址翻译后才为真，避免驱动过早访问设备。
++static READY: KernelCell<bool> = KernelCell::new(false);
++
++unsafe extern "C" {
++    /// 链接脚本给出的启动根页表首地址。符号只标位置，不能把首字节当作指针值。
++    static __boot_page_tables_start: u8;
++}
++
++/// 把页对齐的内核静态表地址 `va` 编成非叶项。减偏移后取物理页号，
++/// 把它放到第 10 位起，只置 V 位，处理器就会继续向下查表。
++fn pointer(va: usize) -> usize {
++    // 去掉 12 位页内偏移，页号左移 10 位，低位只留 V。
++    (va.wrapping_sub(OFFSET) >> 12 << 10) | 1
++}
++
++/// 单核启动时给内核映射总线，设备队列等到启动驱动时再分配。
++/// 已建好可重复调用。若根项已被占用，保留原项并返回错误说明。
++pub fn discover() -> Result<(), &'static str> {
++    if READY.with(|ready| *ready) {
++        return Ok(());
++    }
++    unsafe {
++        // 启动核尚未把根项复制给任务。先检查根项，避免覆盖一整棵已有的子树。
++        let root = &raw const __boot_page_tables_start as *mut usize;
++        if root.add(ROOT_SLOT).read_volatile() != 0 {
++            return Err("启动根的第 258 项已经在用");
++        }
++        for i in 0..COUNT {
++            let pa = FIRST + i * 4096;
++            // V、R、W、A、D。没有 U 和 X。
++            (*(&raw mut L0.0))[i] = (pa >> 12 << 10) | 0xc7;
++        }
++        // 先连好下层，再更新根。刷新地址翻译，避免继续使用旧的查表结果。
++        (*(&raw mut L1.0))[0] = pointer((&raw mut L0.0) as usize);
++        root.add(ROOT_SLOT)
++            .write_volatile(pointer((&raw mut L1.0) as usize));
++        asm!("sfence.vma zero, zero", options(nostack));
++    }
++    READY.with(|ready| *ready = true);
++    Ok(())
++}
++
++/// 按地址次序返回 DeviceID 等于 `id` 的窗口虚拟地址，未建立映射时序列为空。
++/// 每次取下一项才读取设备。键盘和指针设备都是 18，还得检查键位。
++pub fn matching(id: u32) -> impl Iterator<Item = usize> {
++    let n = if READY.with(|ready| *ready) { COUNT } else { 0 };
++    (0..n).map(|i| WINDOW + 4096 * i).filter(move |address| {
++        // 这三个寄存器的偏移分别为 0、4、8。指针每加一就前进四个字节。
++        let raw = *address as *const u32;
++        unsafe {
++            // 依次读 Virtio 标识、传输版本和设备号。寄存器的值必须从设备现读。
++            raw.read_volatile() == 0x7472_6976
++                && raw.add(1).read_volatile() == 2
++                && raw.add(2).read_volatile() == id
++        }
++    })
++}
+--- /dev/null
++++ lab12/src/display_submit.rs
+@@ -0,0 +1,66 @@
++//! 提交一帧像素。返回以后，用户程序可以立即在原地址准备下一帧。
++
++use crate::{
++    abi,
++    user_copy::{self, Direction},
++};
++use oslab_virtio_gpu::Error as GpuError;
++
++/// 提交格式编号 1。每个像素依次存蓝、绿、红、透明度四个八位分量，行间无填充。
++const BGRA8888: usize = 1;
++
++/// 启动显示会话。成功后打印设备号，帧缓冲由驱动持有到会话关闭。
++/// 启动失败会中止当前内核启动流程，避免继续提交给一个无效设备。
++pub fn init() {
++    // 只有建立会话后才打印就绪消息。否则上层会以为显卡已经可用。
++    assert_eq!(
++        crate::gpu_session::oslab_display_start(),
++        0,
++        "启动显示设备失败"
++    );
++    crate::uart_write(
++        "OSLAB_DISPLAY_GPU_READY device_id=16 transport_version=2 task_root_slot=258\n",
++    );
++}
++
++/// 将驱动的 `error` 归为内存不足、尺寸非法或设备错误。
++/// 此处使用正错误号，系统调用出口写入 a0 时再取负。
++fn gpu_errno(error: GpuError) -> i64 {
++    // 调用者可以缩小图像或改正参数。其余命令、队列和复位错误统一报告设备异常。
++    match error {
++        GpuError::OutOfMemory => abi::ENOMEM,
++        GpuError::InvalidGeometry => abi::EINVAL,
++        _ => abi::EIO,
++    }
++}
++
++/// 提交用户的一帧图像。`args` 从 a0 到 a4 依次为地址、字节数、宽、高和格式。
++/// 宽 1 至 1280 像素，高 1 至 720 像素，长度必须正好是宽乘高再乘 4。
++/// 提交成功返回 `Ok(0)`。格式、原始尺寸、用户内存或驱动操作出错时返回正错误号。
++pub fn dispatch(args: [usize; 5]) -> Result<usize, i64> {
++    let [pointer, length, width, height, format] = args;
++    // 先按寄存器的原始宽度检查。限制了宽高以后，乘积最大是 3 686 400。
++    if format != BGRA8888 || width == 0 || height == 0 || width > 1280 || height > 720 {
++        return Err(abi::EINVAL);
++    }
++    if length != width * height * 4 {
++        return Err(abi::EINVAL);
++    }
++
++    crate::task::with_current_space(|space| {
++        // 先确认每一页都可读，避免在调整驱动缓冲区之后才发现跨页错误。
++        user_copy::validate(space, pointer, length, Direction::ReadFromUser)
++            .map_err(user_copy::Error::errno)?;
++
++        // 提交 1 × 1 时，target 恰好有四个字节。设备要求的最小尺寸由驱动另行处理。
++        crate::gpu_session::with_display(|gpu| {
++            let target = gpu
++                .prepare_frame(width as u32, height as u32)
++                .map_err(gpu_errno)?;
++            user_copy::copy_in(space, pointer, target).map_err(user_copy::Error::errno)?;
++            // 整个副本写完才提交。驱动无需借用用户地址，返回后应用可立即改原数组。
++            gpu.present_frame().map_err(gpu_errno)?;
++            Ok(0)
++        })
++    })
++}
+--- /dev/null
++++ lab12/src/dma.rs
+@@ -0,0 +1,122 @@
++//! 连续物理页和 CPU 映射由同一份租约持有。
++use crate::physical_pages::{self as pages, Owner};
++use core::arch::asm;
++
++/// 一次申请只有三个状态。设备还在用时，即使调用者已经返回也得保留页。
++#[derive(Clone, Copy, PartialEq)]
++enum State {
++    /// 页已分配但未固定。可填充数据、申请固定或归还。
++    Cpu,
++    /// 已固定，页面不能归还。设备此刻能访问哪些槽，由在途描述符决定。
++    Device,
++    /// 物理页已还给页池，记录里的旧地址不再授权访问。
++    Released,
++}
++
++/// 计数按整页，访问按有效字节。固定页后要等设备不再使用，才能解除固定并归还。
++pub struct Lease {
++    /// 连续页的物理起点，设备用这个地址访问第一个字节。
++    physical: usize,
++    /// 按页向上取整得到的分配量，归还时需整段匹配。
++    pages: usize,
++    /// 申请时的有效字节数，不能把末页剩余空间算进去。
++    size: usize,
++    /// 记录页是否固定、是否已还给页池。释放后不可逆。
++    state: State,
++}
++
++impl Lease {
++    /// 申请 `size` 个有效字节，初始归 CPU 使用。物理首地址须是 `alignment` 的整数倍，
++    /// 对齐值至少一页。零长度、取整溢出或没有合适的连续页时返回 `None`。
++    pub fn allocate(size: usize, alignment: usize) -> Option<Self> {
++        // 先用受检加法向上取整。页池按页分配，子区间仍按字节检查。
++        let count = size.checked_add(pages::PAGE_SIZE - 1)? / pages::PAGE_SIZE;
++        let physical = pages::allocate_contiguous(Owner::Dma, count, alignment).ok()??;
++        Some(Self {
++            physical,
++            pages: count,
++            size,
++            state: State::Cpu,
++        })
++    }
++
++    /// 返回首字节的来宾物理地址。仅对有效租约有意义，交给设备前还要固定页面。
++    pub fn physical_base(&self) -> u64 {
++        // 设备描述符使用页池返回的物理地址，不要在这里加内核高地址偏移。
++        self.physical as u64
++    }
++
++    /// 返回请求的字节数。即使占两整页，申请 4097 字节时这里仍返回 4097。
++    pub fn requested_size(&self) -> usize {
++        // 直接返回原始申请值，乘页数会把末页的对齐余量也算进去。
++        self.size
++    }
++
++    /// 返回同一段物理页的内核可写别名。裸指针不延长租约，访问前还要确认目标区域没有交给设备读写。
++    pub(crate) fn cpu_base(&self) -> *mut u8 {
++        // 从实验四起，内核一直用同一段高地址访问普通页池。
++        pages::kernel_ptr(self.physical_base())
++    }
++
++    /// 从起点偏移 `offset` 字节，查询长 `length` 字节的区间，返回首字节的物理地址。
++    /// 区间为空、末端溢出、越过有效长度或租约已释放时返回 `None`。
++    pub(crate) fn address_for(&self, offset: usize, length: usize) -> Option<u64> {
++        // 申请 4097 字节时，第二页只有偏移 4096 这一个字节能交给设备。
++        if self.state == State::Released || length == 0 || offset.checked_add(length)? > self.size
++        {
++            return None;
++        }
++        Some((self.physical + offset) as u64)
++    }
++
++    /// 固定成功返回 `true`。重复固定或已经释放时返回 `false`。
++    /// 例如共享页只需固定一次，驱动可以轮流使用其中的空槽，无需每次都重新固定整页。
++    pub(crate) fn pin_for_device(&mut self) -> bool {
++        if self.state != State::Cpu {
++            return false;
++        }
++        // 屏障只约束此处之前的访存和随后的写。之后才填好的请求，发布到队列时仍须排序。
++        unsafe { asm!("fence rw, w", options(nostack)) };
++        self.state = State::Device;
++        true
++    }
++
++    /// 解除对整段内存的固定，之后才能归还页面。
++    ///
++    /// # Safety
++    /// 必须确认整段内存都不会再被设备访问。尚未提交就失败时可直接回滚，
++    /// 已提交则要等相关请求完成或确认设备复位。仅仅超时还不够。
++    pub(crate) unsafe fn device_access_completed(&mut self) {
++        if self.state == State::Device {
++            // 屏障约束读写次序，不会替驱动等待完成通知。
++            unsafe { asm!("fence r, rw", options(nostack)) };
++            self.state = State::Cpu;
++        }
++    }
++
++    /// 仅当页池成功接回整段物理页时返回 `true`。设备仍在使用、重复归还或归属核对失败时
++    /// 返回 `false`，原状态不变。设备完成后可以再试。
++    pub(crate) fn checked_release(&mut self) -> bool {
++        if self.state != State::Cpu {
++            return false;
++        }
++        // 页池核对起点、页数和每页归属。先归还成功，再让租约失效。
++        if pages::release_contiguous(self.physical, self.pages, Owner::Dma).is_err() {
++            return false;
++        }
++        // 高半区映射仍在，租约已经失效。驱动不能再沿用原来的 CPU 地址。
++        self.state = State::Released;
++        true
++    }
++}
++
++impl Drop for Lease {
++    /// 离开作用域时尝试收回 CPU 持有的页。若设备仍可能写入，宁可保留占用，
++    /// 也不能把这段内存发给另一个任务。
++    fn drop(&mut self) {
++        if self.state == State::Cpu {
++            // 析构没有错误返回值。需要确认结果的驱动在移除记录前显式调用 checked_release。
++            let _ = self.checked_release();
++        }
++    }
++}
+--- /dev/null
++++ lab12/src/graphics_api.rs
+@@ -0,0 +1,212 @@
++//! GPU 和键盘通过同一张回调表向本内核申请 DMA 内存。
++//!
++//! 驱动可以复制租约描述符。释放后，页和 Vec 的槽位都可以重用，
++//! 因此向外只给本次分配的编号。查找时不解引用传回来的 cookie。
++use crate::{dma, runtime::KernelCell};
++use crate::lab_api::{OslabVgpuDmaOps as Ops, OslabVgpuLease as Lease};
++use alloc::vec::Vec;
++use core::{ffi::c_void, ptr};
++
++/// 显卡和键盘共用的在用租约表。驱动只持有副本，归属和使用状态始终以内核记录为准。
++struct Table {
++    /// 从 1 开始的下一个令牌。回绕到 0 时停止发放，避免旧副本误指新分配。
++    next: usize,
++    /// 一项对应一次未释放的分配，保存编号与真正持有物理页的租约。表内位置可以变动。
++    live: Vec<(usize, dma::Lease)>,
++}
++
++/// 单核内核保存的唯一租约表。表本身的地址固定，内部数组在扩容时可以搬迁。
++static TABLE: KernelCell<Table> = KernelCell::new(Table {
++    next: 1,
++    live: Vec::new(),
++});
++
++/// 返回用于识别本表的上下文地址。驱动原样交回它即可，无需解引用。
++fn owner() -> *mut c_void {
++    // 取静态表自身的地址，不取内部 Vec 的数据指针，扩容不会改变它。
++    (&raw const TABLE).cast_mut().cast()
++}
++
++impl Table {
++    /// 把驱动传回的 `view` 与在用记录逐项比较，返回此刻的下标。
++    /// 外来、已释放或任一字段被改动的副本返回 `None`。移除记录后不能再用旧下标。
++    fn locate(&self, view: &Lease) -> Option<usize> {
++        if view.owner != owner() {
++            return None;
++        }
++        // 只沿内核的记录查找。cookie 仅携带编号，不能按指针去读取内容。
++        self.live.iter().position(|(id, lease)| {
++            *id == view.cookie.addr()
++                && lease.cpu_base().cast() == view.cpu
++                && lease.physical_base() == view.gpa
++                && lease.requested_size() == view.bytes
++        })
++    }
++}
++
++/// 确认 `ctx` 来自本表后，在独占借用期间执行一次 `f` 并返回其结果。
++/// 来源不符时不调用闭包，直接返回 `None`。访问期间不调度，不重入回调。
++fn with_table<R>(ctx: *mut c_void, f: impl FnOnce(&mut Table) -> Option<R>) -> Option<R> {
++    // 先核对调用者，借用只在下方的闭包调用期间存活。
++    if ctx != owner() {
++        return None;
++    }
++    TABLE.with(f)
++}
++
++/// 从 `ctx` 对应的表中申请 `bytes` 个有效字节，物理地址按 `alignment` 字节对齐。
++/// 长度须非零，对齐至少一页。仅成功时写出 `out` 并返回 `true`。
++/// 失败可能是无合适的连续页，也可能是保存租约的表无法扩容。
++///
++/// # Safety
++/// 非空 `out` 必须对齐且能写入一份完整租约。调用期间独占驱动。
++unsafe extern "C" fn allocate(
++    ctx: *mut c_void,
++    bytes: usize,
++    alignment: usize,
++    out: *mut Lease,
++) -> bool {
++    if out.is_null() {
++        return false;
++    }
++    with_table(ctx, |table| {
++        if table.next == 0 {
++            return None;
++        }
++        // 先给新记录留好位置，免得取到了连续页，却没有地方记下租约。
++        table.live.try_reserve(1).ok()?;
++        let lease = dma::Lease::allocate(bytes, alignment)?;
++        let id = table.next;
++        // 给驱动两种地址。CPU 写内存用高地址，设备描述符要填物理地址。
++        let view = Lease {
++            owner: ctx,
++            cookie: ptr::without_provenance_mut(id),
++            cpu: lease.cpu_base().cast(),
++            bytes,
++            gpa: lease.physical_base(),
++        };
++        table.next = id.wrapping_add(1);
++        // 登记成功后才写输出。编号递增，即使页被复用也能认出过期句柄。
++        table.live.push((id, lease));
++        unsafe { ptr::write(out, view) };
++        Some(true)
++    })
++    .unwrap_or(false)
++}
++
++/// 核对 `ctx` 和 `handle`，对整段页面进行固定。过期、重复固定或空句柄返回 `false`。
++///
++/// # Safety
++/// 非空句柄需对齐、可读且已初始化。固定只阻止页被回收。驱动仍须逐个跟踪在途请求，
++/// 不得覆盖设备还在使用的槽，其他空槽可以继续填入新请求。
++unsafe extern "C" fn pin(ctx: *mut c_void, handle: *mut Lease) -> bool {
++    with_table(ctx, |table| {
++        let i = table.locate(unsafe { handle.as_ref()? })?;
++        // 从内核记录检查当前状态，不能只根据驱动手里的副本判断。
++        Some(table.live[i].1.pin_for_device())
++    })
++    .unwrap_or(false)
++}
++
++/// 解除 `ctx` 名下 `handle` 的固定，允许后续归还。无效副本不影响其他租约。
++///
++/// # Safety
++/// 非空句柄须对齐且可读。要确认整段都不再有设备访问。请求从未提交时可回滚，
++/// 否则应等相关请求全部完成或确认复位。超时不能证明设备停止访问。
++unsafe extern "C" fn unpin(ctx: *mut c_void, handle: *mut Lease) {
++    with_table(ctx, |table| {
++        let i = table.locate(unsafe { handle.as_ref()? })?;
++        // 只能解除自己的固定。完成一条请求时，同页的其他槽可能仍然在用。
++        unsafe { table.live[i].1.device_access_completed() };
++        Some(())
++    });
++}
++
++/// 在 `ctx` 中找到 `handle`，从起点偏移 `offset` 字节查询连续的 `bytes` 字节。
++/// 区间须非空且完全落在申请长度内。成功才把来宾物理地址写入 `out` 并返回 `true`。
++///
++/// # Safety
++/// 非空句柄须对齐且可读。非空输出位置须能独占写入一个对齐的 `u64`。
++unsafe extern "C" fn gpa(
++    ctx: *mut c_void,
++    handle: *const Lease,
++    offset: usize,
++    bytes: usize,
++    out: *mut u64,
++) -> bool {
++    if out.is_null() {
++        return false;
++    }
++    let address = with_table(ctx, |table| {
++        let i = table.locate(unsafe { handle.as_ref()? })?;
++        table.live[i].1.address_for(offset, bytes)
++    });
++    // 先把整个区间查完。失败时连一个字节也不写到输出位置。
++    let Some(address) = address else {
++        return false;
++    };
++    unsafe { ptr::write(out, address) };
++    true
++}
++
++/// 把 `ctx` 中 `handle` 对应的物理页还给页池。成功清空这个副本并返回 `true`。
++/// 设备仍在使用、句柄无效或归还失败时返回 `false`，记录不变。
++///
++/// # Safety
++/// 非空句柄须对齐、已初始化且可读写。归还后不能再沿用指向这段缓冲区的指针。
++unsafe extern "C" fn release(ctx: *mut c_void, handle: *mut Lease) -> bool {
++    with_table(ctx, |table| {
++        let i = table.locate(unsafe { handle.as_ref()? })?;
++        if !table.live[i].1.checked_release() {
++            return Some(false);
++        }
++        // 真正归还以后才删除记录。即使外面还留有副本，locate 也找不到旧编号了。
++        table.live.swap_remove(i);
++        unsafe { ptr::write_bytes(handle, 0, 1) };
++        Some(true)
++    })
++    .unwrap_or(false)
++}
++
++/// 驱动轮询时做一次短暂停顿。这里只需统一签名中的占位参数，无需操作租约表。
++///
++/// # Safety
++/// 驱动仍持有队列，调用期间不得切换到另一个会重入此驱动的任务。
++unsafe extern "C" fn yield_now(_: *mut c_void) {
++    // 暂停对状态寄存器的紧密轮询，不把控制权交给调度器。
++    core::hint::spin_loop();
++}
++
++/// 按驱动约定排列的六个回调。函数地址和上下文在整个开机期间都有效。
++static OPS: Ops = Ops {
++    allocate,
++    pin,
++    unpin,
++    gpa,
++    release,
++    yield_now,
++};
++
++/// 把所有者地址写入 `context` 并返回共享操作表。输出指针为空时直接返回空指针。
++///
++/// # Safety
++/// 非空 `context` 必须对齐且能写入一个指针。驱动每次回调都要原样传回该值。
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn oslab_dma_ops(context: *mut *mut c_void) -> *const Ops {
++    if context.is_null() {
++        return ptr::null();
++    }
++    // 传出的是静态表的标识，不能给驱动一个可能因数组扩容而失效的元素地址。
++    unsafe { context.write(owner()) };
++    &OPS
++}
++
++/// 从已映射的窗口中借用第一块显卡的寄存器首地址。无设备时返回空指针。
++/// 驱动按 32 位寄存器访问，窗口在内核中保持映射。
++#[unsafe(no_mangle)]
++pub extern "C" fn oslab_gpu_mmio() -> *mut u32 {
++    // 16 是显卡的设备号。此处只取第一个匹配窗口。
++    crate::devices::matching(16)
++        .next()
++        .map_or(ptr::null_mut(), |address| address as *mut u32)
++}
+--- /dev/null
++++ lab12/src/input.rs
+@@ -0,0 +1,84 @@
++//! 将完整的键盘更新交给用户。先检查缓冲区并复制，最后才从队列中移除。
++use crate::{
++    abi,
++    graphics_hal::KernelHal,
++    runtime::KernelCell,
++    user_copy::{self, Direction},
++};
++use core::ptr::NonNull;
++use oslab_virtio_input::{EventRecord, InputAdapter, KEYBOARD_SOURCE, MAX_READ_RECORDS};
++use virtio_drivers::{
++    device::input::VirtIOInput,
++    transport::mmio::{MmioTransport, VirtIOHeader},
++};
++
++/// 把输入队列、DMA 回调和寄存器窗口组合为本内核的键盘驱动。窗口在本次启动中始终映射。
++type Keyboard = InputAdapter<KernelHal, MmioTransport<'static>>;
++/// 初始化前为 `None`，找到支持 A 键的设备后保存驱动和它尚未交付的记录。
++static INPUT: KernelCell<Option<Keyboard>> = KernelCell::new(None);
++
++/// 在单核启动阶段接入第一个可用键盘，已经接入时直接返回。
++/// 键盘和指针设备都报告 18，适配器还会检查 A 键能力。
++/// 寄存器无效、无法建立队列或最终找不到合适的设备时进入 panic 处理，串口保留标记和可取得的源码位置。
++pub fn init() {
++    if INPUT.with(|input| input.is_some()) {
++        return;
++    }
++    for address in crate::devices::matching(18) {
++        let header = NonNull::new(address as *mut VirtIOHeader).unwrap();
++        // devices::discover 已经永久映射这一页，当前还没有其他使用者。
++        let transport = unsafe { MmioTransport::new(header, 4096) }.expect("输入设备窗口");
++        let device = VirtIOInput::<KernelHal, _>::new(transport).expect("无法启动输入队列");
++        // 只有通过能力检查的设备才留在 INPUT 中。跳过指针设备，继续找键盘。
++        if let Ok(keyboard) = InputAdapter::attach(device, KEYBOARD_SOURCE) {
++            INPUT.with(|input| *input = Some(keyboard));
++            crate::uart_write(
++                "OSLAB_VIRTIO_INPUT_READY device_id=18 transport_version=2 source=keyboard queue=64\n",
++            );
++            return;
++        }
++    }
++    panic!("没有找到支持 A 键的输入设备");
++}
++
++/// 处理 1034 号调用。`args` 依次为用户目标地址、容量（1 至 16 条）和保留标志 0。
++/// 成功返回完整记录数，每条 16 字节。没有可交付的更新时返回 0，不访问目标地址。
++/// 错误分支带正错误号，系统调用出口再取负。复制失败时不消费队首。
++pub(crate) fn dispatch(args: [usize; 3]) -> Result<usize, i64> {
++    let [address, capacity, flags] = args;
++    // 先检查记录数换算成字节数会不会溢出，再判断容量是否在允许范围内。
++    let length = capacity.checked_mul(16).ok_or(abi::EOVERFLOW)?;
++    if !(1..=MAX_READ_RECORDS).contains(&capacity) || flags != 0 {
++        return Err(abi::EINVAL);
++    }
++
++    // 借用 INPUT 期间不阻塞、不调度。退出闭包并写好 a0 后，分派函数才在返回用户态前让出处理器。
++    INPUT.with(|slot| {
++        let keyboard = slot.as_mut().ok_or(abi::ENODEV)?;
++        keyboard.ack_interrupt();
++        keyboard.poll();
++        // 先在内核中试取，不删除队首。容量不够时不能拆散同一组按键更新。
++        let mut records = [EventRecord::default(); MAX_READ_RECORDS];
++        let n = keyboard
++            .peek(&mut records[..capacity])
++            .map_err(|_| abi::ENODEV)?;
++        if n == 0 {
++            return Ok(0);
++        }
++
++        crate::task::with_current_space(|space| {
++            // 容量为 3，只有两条能交付。检查 48 字节，写入 32 字节。
++            user_copy::validate(space, address, length, Direction::WriteToUser)
++                .map_err(user_copy::Error::errno)?;
++            let mut bytes = [[0u8; 16]; MAX_READ_RECORDS];
++            for (record, slot) in records[..n].iter().zip(&mut bytes) {
++                record.encode_le(slot);
++            }
++            user_copy::copy_out(space, address, bytes[..n].as_flattened())
++                .map_err(user_copy::Error::errno)
++        })?;
++        // 用户已读得到这批记录，至此才允许队首向前移动。
++        keyboard.commit(n).map_err(|_| abi::ENODEV)?;
++        Ok(n)
++    })
++}
+--- lab11/src/main.rs
++++ lab12/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 综合测试结束后，挂载另一份供串口交互的课程镜像。
++//! 把键盘和显示接好，再从 shell 启动 mGBA。
+ 
+ extern crate alloc;
+ 
+@@ -11,9 +11,17 @@
+ pub use oslab_sbi as sbi;
+ 
+ mod argv_stack;
++mod devices;
+ mod diagnostic;
++mod display_submit;
++mod dma;
+ mod elf_loader;
+ mod elf_validate;
++mod graphics_api;
++#[path = "../../../lib/virtio/kernel_hal.rs"]
++mod graphics_hal;
++oslab_virtio_gpu::kernel_session!(gpu_session, crate::graphics_hal::KernelHal);
++mod input;
+ mod kernel_api;
+ mod minifs;
+ mod minifs_user;
+@@ -68,24 +76,27 @@
+     runtime::oslab_kernel_panic()
+ }
+ 
+-/// 检查一连串应用的运行和资源回收，再启动可交互的 shell。
++/// 接入显卡和键盘，检查图形与按键，最后给交互程序重新准备显示服务。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 从同一内核连续启动多个程序，才能发现上一个任务遗留的页、消息或输入归属。
++    // 先把设备窗口加入内核页表。寄存器可读以后，驱动才能向设备提交队列。
+     trap::install();
+     assert_eq!(unsafe { crate::pages::map_pool() }, 0);
++    devices::discover().expect("映射 Virtio 设备窗口");
+     sleep::start_production_preemption();
+-    unsafe { lab_api::oslab_judge_lab_11_testcase() };
+     // 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。
+     unsafe { lab_api::oslab_judge_lab_9_group_extensions_testcase() };
++    input::init();
++    unsafe { lab_api::oslab_judge_lab_12_testcase() };
+     resources::mount_course();
+     // 测试已经结束。用普通的文件调用把 play 放进本次开机的镜像。
+     if unsafe { teaching::run("install-play") }.is_err() {
+         uart_write("没能装入 play，仍可以使用 shell 的其他命令。\n");
+     }
+     stdio::set_stdin_owner(0).expect("撤销原来的前台指定");
++    display_submit::init();
+     uart_write(
+-        "[实验十一] 出现 shell 提示符后输入 editor notes 新建文件，回到 shell 后输入 exit 关机。\n"
++        "[实验十二] 出现 shell 提示符后可输入 mgba pokemon.gba --frames 50，回到 shell 后输入 exit 关机。\n"
+     );
+     uart_write("OSLAB_REFERENCE_KERNEL_READY\n");
+     resources::run_shell()
+--- lab11/src/physical_pages.rs
++++ lab12/src/physical_pages.rs
+@@ -20,14 +20,16 @@
+     PageTable,
+     /// 用户数据页。携带所属空间的根页号，两个仍存活的空间不会共用同一编号。
+     User(u32),
++    /// 驱动持有的直接内存访问（DMA）缓冲页，设备用完以后才能归还。
++    Dma,
+ }
+ 
+ /// 页池拒绝请求的原因。合法分配请求遇到空闲页不足时单独返回 `Ok(None)`。
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum Error {
+-    /// 传入的物理地址没有指向页首。
++    /// 物理地址没有按页对齐，或分配时请求的页数、对齐值不合要求。
+     Unaligned,
+-    /// 页首物理地址在普通页池的范围之外。
++    /// 页首不在池内，或要求释放的范围为空、超出池尾。
+     OutsideInventory,
+     /// 当前归属与预期不符，或该类页不能借给请求方。
+     NotOwned,
+@@ -72,38 +74,73 @@
+     (pa + 0xffff_ffbf_8000_0000) as *mut u8
+ }
+ 
+-/// 给 `owner` 分配一张清零的页，成功返回 `Ok(Some(页首物理地址))`。
+-/// 最多找一圈。全部用完时返回 `Ok(None)`，输出物理地址的责任留给外层的 C 接口。
++/// 给 `owner` 取一张已清零的页。成功返回 `Ok(Some(页首物理地址))`，
++/// 池满返回 `Ok(None)`。这里只申请一页并按页对齐，符合分配器的参数限制。
+ pub fn allocate(owner: Owner) -> Result<Option<usize>, Error> {
++    // 第二个参数按页计数，第三个参数按字节指定对齐，两者在这里都是一页。
++    allocate_contiguous(owner, 1, PAGE_SIZE)
++}
++
++/// 查找时允许回到开头，分出去的连续页不能跨过池尾。
++/// `pages` 是正页数，`alignment` 是首个物理地址的对齐字节数，至少一页。
++/// 找到合适的段后把整段登记给 `owner`、清零并返回首地址。没有合适的段返回 `Ok(None)`，
++/// 页数为零、超过池容量或对齐值太小返回 `Err(Error::Unaligned)`。
++pub fn allocate_contiguous(
++    owner: Owner,
++    pages: usize,
++    alignment: usize,
++) -> Result<Option<usize>, Error> {
++    if pages == 0 || pages > PAGE_COUNT || alignment < PAGE_SIZE {
++        return Err(Error::Unaligned);
++    }
+     POOL.with(|pool| {
+         // 游标按页池总数取模，每个候选起点最多试一次。
+         for _ in 0..PAGE_COUNT {
+             let i = pool.next;
+             pool.next = (i + 1) % PAGE_COUNT;
+-            if pool.owners[i].is_some() {
++            let pa = FIRST + i * PAGE_SIZE;
++            // 用剩余页数检查末端，保证下面取得的切片不会跨过池尾。
++            if pa % alignment != 0 || pages > PAGE_COUNT - i {
+                 continue;
+             }
+-
+-            let pa = FIRST + i * PAGE_SIZE;
+-            pool.owners[i] = Some(owner);
+-            // 所有根共享高半区的 S 态映射。这张页刚分给我们，还没有别人在使用。
+-            unsafe { kernel_ptr(pa as u64).write_bytes(0, PAGE_SIZE) };
++            let entries = &mut pool.owners[i..i + pages];
++            if entries.iter().any(Option::is_some) {
++                continue;
++            }
++
++            // 整段都可用才改归属。高半区里对应的虚拟地址也连续。
++            entries.fill(Some(owner));
++            // 这一段刚从空闲变成独占，且高半区指针覆盖整段，可以直接按字节清零。
++            unsafe { kernel_ptr(pa as u64).write_bytes(0, pages * PAGE_SIZE) };
++            pool.next = (i + pages) % PAGE_COUNT;
+             return Ok(Some(pa));
+         }
+         Ok(None)
+     })
+ }
+ 
+-/// 归还页首物理地址为 `pa` 的一页，须由 `owner` 持有且已经停止使用。
+-/// 成功返回 `Ok(())`，下一次分配先试刚归还的这一页。地址或归属错误时返回错误，保留原记录。
++/// 归还物理页首为 `pa`、应由 `owner` 持有的一页。须先停止使用这张页。
++/// 成功返回 `Ok(())`，地址或归属有误时保留原记录并返回对应错误。
+ pub fn release(pa: usize, owner: Owner) -> Result<(), Error> {
+-    let i = index(pa)?;
+-    POOL.with(|pool| {
+-        if pool.owners[i] != Some(owner) {
+-            return Err(Error::NotOwned);
+-        }
+-        // 这里只清归属，页里的旧内容留到下一次分配时再清零。
+-        pool.owners[i] = None;
++    // 以一页为单位走相同的归属检查，拒绝其他持有人代为归还。
++    release_contiguous(pa, 1, owner)
++}
++
++/// 核对整段。末页归属不对时，前面的页也不能变成空闲页。
++/// 从物理页首 `pa` 起归还 `pages` 张已停止使用的页，每张都应归 `owner`。
++/// 成功返回 `Ok(())`。地址、页数、归属任一不符都返回错误，原记录保持不变。
++pub fn release_contiguous(pa: usize, pages: usize, owner: Owner) -> Result<(), Error> {
++    let i = index(pa)?;
++    if pages == 0 || pages > PAGE_COUNT - i {
++        return Err(Error::OutsideInventory);
++    }
++    POOL.with(|pool| {
++        let entries = &mut pool.owners[i..i + pages];
++        if entries.iter().any(|entry| *entry != Some(owner)) {
++            return Err(Error::NotOwned);
++        }
++        // 只清归属。数据留到下次分配时再清零，并把搜索起点移到刚腾出的地方。
++        entries.fill(None);
+         pool.next = i;
+         Ok(())
+     })
+--- lab11/src/syscall.rs
++++ lab12/src/syscall.rs
+@@ -4,11 +4,11 @@
+ 
+ /// 处理已确认来自 U 态的 ecall。`frame` 保存调用号 a7、参数寄存器和返回地址。
+ /// 能返回用户态的调用都会越过 ecall，将成功值或负错误码写回 a0，未知调用号返回 `-ENOSYS`。
+-/// 主动退出的任务不会返回。主动让出时，先写好返回值再让调度器切换任务。
++/// 主动退出的任务不会返回。主动让出或读取设备事件时，先写好返回值再让调度器切换任务。
+ pub fn dispatch(frame: &mut TrapFrame) {
+     // x[17] 对应 a7，x[10] 起依次为 a0、a1 等。先读参数，最后才用结果覆盖原来的 a0。
+     let number = frame.x[17];
+-    let [a0, a1, a2, a3] = frame.x[10..14].try_into().unwrap();
++    let [a0, a1, a2, a3, a4] = frame.x[10..15].try_into().unwrap();
+     // ecall 占 4 字节。即使调用号未知，返回时也要越过它。
+     frame.sepc += 4;
+     let result = match number {
+@@ -31,13 +31,16 @@
+         }
+         // 启动程序还要读取 a4 中的完成队列号，因此直接把保存的寄存器帧交给它。
+         abi::SYS_SPAWN => crate::spawn::spawn(frame).map(|id| id as usize),
++        abi::SYS_DISPLAY_SUBMIT => crate::display_submit::dispatch([a0, a1, a2, a3, a4]),
++        abi::SYS_INPUT_READ => crate::input::dispatch([a0, a1, a2]),
+         _ => Err(abi::ENOSYS),
+     };
+ 
+     // 内部函数用正的错误号。写入 a0 时取负，成功值保持原样。
+     frame.x[10] = result.unwrap_or_else(|errno| (-errno as isize) as usize);
+-    // 先写好返回值再换栈，等任务恢复时由汇编还原 a0。
+-    if number == abi::SYS_YIELD {
++    // 先写好返回值再换栈。等任务恢复，汇编会从这个帧还原 a0。
++    // 读取设备事件后也让出一次处理器，避免持续轮询的任务独占执行时间。
++    if matches!(number, abi::SYS_YIELD | abi::SYS_INPUT_READ) {
+         task::yield_current();
+     }
+ }

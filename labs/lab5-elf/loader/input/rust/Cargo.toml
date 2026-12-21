@@ -1,0 +1,12 @@
+[package]
+name="oslab-elf-input"
+version="0.1.0"
+edition="2024"
+[dependencies]
+oslab_syscall={package="oslab-syscall",path="../../../../../user/rust/lib/syscall"}
+[[bin]]
+name="oslab-rust-user"
+path="main.rs"
+[profile.release]
+panic="abort"
+opt-level="z"

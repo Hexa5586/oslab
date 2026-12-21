@@ -1,0 +1,689 @@
+--- lab9/src/kernel_api.rs
++++ lab10/src/kernel_api.rs
+@@ -2,6 +2,7 @@
+ 
+ use crate::{abi, elf_loader, task};
+ use crate::lab_api::OslabArgument as Argument;
++use crate::mq;
+ 
+ /// 把调度器的 `error` 转成 S 态调用者约定的负错误码。
+ fn task_error(error: task::Error) -> i32 {
+@@ -10,7 +11,7 @@
+         task::Error::Full => -abi::EAGAIN as i32,
+         task::Error::NotJoinable => -abi::ENOENT as i32,
+         task::Error::IdExhausted => -abi::EOVERFLOW as i32,
+-
++        task::Error::Commit(e) => -(e as i32),
+         task::Error::AlreadyRunning | task::Error::NoRunnable => -abi::EBUSY as i32,
+     }
+ }
+@@ -180,3 +181,14 @@
+     // stdio 内部用正错误号。跨过 S 态接口时取负，成功分支把空结果映射为 0。
+     crate::stdio::set_stdin_owner(id).map_or_else(|error| -(error as i32), |_| 0)
+ }
++
++/// 在 `owner` 拥有的空队列 `queue` 上预约就绪任务 `child` 的退出通知。这里不改变标准输入归属。
++/// 成功返回 0，任务状态不符返回 `-EINVAL`，队列不满足预约条件时返回相应负错误码。
++#[unsafe(no_mangle)]
++pub extern "C" fn oslab_task_bind_completion(owner: u64, queue: u64, child: u64) -> i32 {
++    // 先确认父任务存活、子任务还在就绪队列，再由消息模块核对队列所有权与可用性。
++    if !task::is_live(owner) || task::state_of(child) != Some(task::TaskState::Runnable) {
++        return -abi::EINVAL as i32;
++    }
++    mq::reserve_completion(owner, queue, child).map_or_else(|e| -(e as i32), |_| 0)
++}
+--- lab9/src/main.rs
++++ lab10/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 挂载一次内存盘，让前一个程序留下文件，再让 cat 读回来。
++//! 让 files 留下 notes。接下来可以在 shell 中启动 cat 来读这个文件。
+ 
+ extern crate alloc;
+ 
+@@ -22,7 +22,9 @@
+ pub mod pages {
+     include!(concat!(env!("OSLAB_TEACHING_DIR"), "/pages-rust.rs"));
+ }
++mod resources;
+ mod sleep;
++mod spawn;
+ mod stdio;
+ mod sv39;
+ mod memory_api;
+@@ -66,33 +68,23 @@
+     runtime::oslab_kernel_panic()
+ }
+ 
+-/// 在一次挂载中让两个任务先写后读，再分别运行基础文件操作与选做检查。
++/// 检查按名启动和子任务完成通知，随后进入能运行 cat 的交互环境。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 试跑函数负责装入程序。两次任务共享的文件来自同一片内存，不能在中间换根。
++    // 前台任务等待输入或子任务时要交出处理器，先启用调度再启动程序。
+     trap::install();
+     assert_eq!(unsafe { crate::pages::map_pool() }, 0);
+     sleep::start_production_preemption();
+-    unsafe extern "C" {
+-        /// 链接脚本标出的课程内存盘首字节。挂载期间由文件系统独占这片内存。
+-        static mut __ramdisk_start: u8;
+-        /// 有效镜像的尾后地址，不包括内存盘预留区中尚未使用的部分。
+-        static __ramdisk_used_end: u8;
+-    }
+-    let start = &raw mut __ramdisk_start;
+-    let bytes = (&raw const __ramdisk_used_end as usize) - start as usize;
+-    unsafe {
+-        assert_eq!(lab_api::oslab_minifs_mount(start.cast(), bytes as u64), 0);
+-        // files 删除后又重建 notes。同一次挂载里，cat 应该读到重建后的内容。
+-        let result = teaching::run("files").and_then(|_| teaching::run("cat-notes"));
+-        // 用例会挂载各自的小镜像，先卸载这份。
+-        assert_eq!(lab_api::oslab_minifs_unmount(), 0);
+-        result.expect("检查文件内容和任务退出值");
+-    }
+-    unsafe { lab_api::oslab_judge_lab_9_testcase() };
++    unsafe { lab_api::oslab_judge_lab_10_testcase() };
+     // 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。
+     unsafe { lab_api::oslab_judge_lab_9_group_extensions_testcase() };
+-    shutdown()
++    resources::mount_course();
++    // 这次创建的 notes 要留给 shell 中的 cat。
++    unsafe { teaching::run("files") }.expect("创建 notes");
++    stdio::set_stdin_owner(0).expect("撤销原来的前台指定");
++    uart_write("[实验十] 出现 shell 提示符后输入 cat notes 读文件，输入 exit 关机。\n");
++    uart_write("OSLAB_REFERENCE_KERNEL_READY\n");
++    resources::run_shell()
+ }
+ 
+ /// 给 C 接口发送一个原始字节 `byte`。等到串口能接收再写，不负责补换行。
+--- lab9/src/mq.rs
++++ lab10/src/mq.rs
+@@ -6,12 +6,22 @@
+ 
+ /// 发送方提供的 72 字节请求。只有长度和载荷由发送方选择，`requested_kind` 必须填 0。
+ type Message = abi::oslab_mq_message;
+-/// 接收者读到的 96 字节记录，含内核填入的消息类型和发送任务号。
++/// 接收方读到的 96 字节记录。普通消息和内核生成的完成通知共用这种布局。
+ type Record = abi::oslab_mq_record;
+ /// 全内核可分配的队列槽数，槽号从 0 开始且小于该值。
+ const SLOTS: usize = abi::MQ_QUEUE_SLOTS as usize;
+ /// 按槽号索引的定长队列表。槽可以复用，旧编号会被代次检查拒绝。
+ type Queues = [Queue; SLOTS];
++/// 一次完成通知的预约。内核可能先回收孩子，父任务稍后才读记录，因此只保留任务号，退出结果另存入队列。
++#[derive(Clone, Copy)]
++struct Completion {
++    /// 持有队列的父任务号。同一父任务同时至多有一条尚未解除的预约。
++    owner: u64,
++    /// 将来报告退出结果的子任务号，独立于可能被复用的任务槽号。
++    child: u64,
++    /// 完成记录是否已投递。投递后仍保留预约，直到成功接收或队列被删除。
++    queued: bool,
++}
+ 
+ /// 队列表的一个槽。消息和阻塞的接收者分别排队，队列被删除时只保留代次供后续分配使用。
+ struct Queue {
+@@ -23,6 +33,8 @@
+     records: VecDeque<Record>,
+     /// 按阻塞先后保存任务号。同一任务只登记一次，每投递一条记录最多取出一个等待者。
+     waiters: VecDeque<u64>,
++    /// `Some` 表示专供一个孩子的完成通知使用，此时即使记录为空也拒绝普通发送。
++    completion: Option<Completion>,
+ }
+ 
+ impl Queue {
+@@ -32,6 +44,7 @@
+         owner: None,
+         records: VecDeque::new(),
+         waiters: VecDeque::new(),
++        completion: None,
+     };
+ 
+     /// 将本队列的代次和已核实的下标 `slot` 编为正队列号。第 32 到 62 位存放代次，低 32 位存放槽号。
+@@ -90,7 +103,7 @@
+ /// 以 `owner` 身份删除 `id` 指定的队列，丢弃未读记录并唤醒所有等待者。
+ /// 成功返回 `Ok(())`，编号非法、队列已删除、非创建者分别返回 `EINVAL`、`EIDRM`、`EPERM`。
+ fn destroy(owner: u64, id: u64) -> Result<(), i64> {
+-    let waiters = QUEUES.with(|queues| {
++    let (waiters, binding) = QUEUES.with(|queues| {
+         let slot = live(queues, id)?;
+         let q = &mut queues[slot];
+         if q.owner != Some(owner) {
+@@ -99,11 +112,15 @@
+         // 先清除所有者，使等待者重查旧编号时得到 EIDRM。保留代次供下次创建时递增。
+         q.owner = None;
+         q.records.clear();
+-        // 把等待表移给外层循环，原槽留下空表。唤醒任务前先归还全局队列表。
+-        Ok(core::mem::take(&mut q.waiters))
++        // 移走等待表和预约，将原位置恢复为空。后面通知调度器时已归还队列表。
++        Ok((core::mem::take(&mut q.waiters), q.completion.take()))
+     })?;
+     for waiter in waiters {
+         task::wake(waiter);
++    }
++    // 预约随队列取消，也要让前台输入的管理代码判断能否把标准输入交还父任务。
++    if let Some(c) = binding {
++        crate::stdio::completion_cancelled(c.owner, c.child);
+     }
+     Ok(())
+ }
+@@ -127,13 +144,108 @@
+     }
+ }
+ 
+-/// 以 `source` 为来源向队列 `id` 发送一条普通消息。`request` 在检查队列号后才读取请求，
++/// 只检查 `queues` 中 `id` 所指的槽能否由 `owner` 预约，成功返回槽号且不修改队列。
++/// 沿用编号检查的错误，非创建者返回 `EPERM`，非空或存在冲突预约返回 `EBUSY`。
++fn available(queues: &Queues, owner: u64, id: u64) -> Result<usize, i64> {
++    let slot = live(queues, id)?;
++    let q = &queues[slot];
++    if q.owner != Some(owner) {
++        return Err(abi::EPERM);
++    }
++    // 即使本槽空闲，父任务也可能在另一个槽中留有尚未领走的通知，必须检查整张表。
++    if !q.records.is_empty()
++        || q.completion.is_some()
++        || queues
++            .iter()
++            .filter_map(|q| q.completion)
++            .any(|c| c.owner == owner)
++    {
++        return Err(abi::EBUSY);
++    }
++    Ok(slot)
++}
++
++/// 在装入程序前检查父任务 `owner` 是否可以预约队列 `id`。
++/// 可用返回 `Ok(())`，失败沿用 `available` 的正错误号。这里不占用队列，装载失败时无需撤销。
++pub fn validate_completion(owner: u64, id: u64) -> Result<(), i64> {
++    // 这时还没有子任务号，检查通过也不把槽号带出借用范围。真正预约时会重新检查。
++    QUEUES.with(|queues| available(queues, owner, id).map(|_| ()))
++}
++
++/// 给父任务 `owner` 的队列 `id` 预约子任务 `child` 的退出通知，成功返回 `Ok(())`。
++/// S 态可以直接关联已就绪的孩子，spawn 则在装好程序后、孩子入队前调用。
++/// 队列不合格时返回资格检查的错误，孩子已有预约返回 `EBUSY`。失败时不改变原预约。
++pub fn reserve_completion(owner: u64, id: u64, child: u64) -> Result<(), i64> {
++    QUEUES.with(|queues| {
++        let slot = available(queues, owner, id)?;
++        // 父任务和队列已通过检查。再核对孩子，确保同一个退出结果只会向一条队列报告。
++        if queues
++            .iter()
++            .filter_map(|q| q.completion)
++            .any(|c| c.child == child)
++        {
++            return Err(abi::EBUSY);
++        }
++        // 先建立关联，孩子尚未退出，记录仍为空。这时就要阻止普通发送占用队列。
++        queues[slot].completion = Some(Completion {
++            owner,
++            child,
++            queued: false,
++        });
++        Ok(())
++    })
++}
++
++/// 查询 `child` 应当把标准输入交还给谁。返回尚有预约的父任务号，父任务已退出或取消了通知则返回 `None`。
++pub fn foreground_parent(child: u64) -> Option<u64> {
++    QUEUES.with(|queues| {
++        queues
++            // 每个孩子最多关联一个槽。跳过没有预约的队列，从剩余关联中取出父任务号。
++            .iter()
++            .filter_map(|q| q.completion)
++            .find(|c| c.child == child)
++            .map(|c| c.owner)
++    })
++}
++
++/// 为 `child` 投递一次完成记录。`reason` 区分主动退出和用户异常，`status` 分别取退出参数的低八位或 -1。
++/// 没有预约或已投递时直接结束，成功入队可唤醒一名接收者。领走通知前仍禁止普通消息占用队列。
++pub fn complete_task(child: u64, status: i32, reason: u32) {
++    let waiter = QUEUES.with(|queues| {
++        // 闭包返回 Option。找不到未投递的关联时，问号使闭包返回 None，外层也就不唤醒任务。
++        let q = queues
++            .iter_mut()
++            .find(|q| q.completion.is_some_and(|c| c.child == child && !c.queued))?;
++        // 预约时队列为空，之后不能发送普通消息，因此必定有空位。退出结果按值保存，不再依赖任务槽。
++        assert!(q.records.is_empty());
++        let record = Record {
++            kind: abi::MQ_RECORD_KIND_TASK_COMPLETION,
++            payload_length: 0,
++            source_task_id: child,
++            completion_status: status,
++            completion_reason: reason,
++            reserved_zero: 0,
++            payload: [0; abi::MQ_PAYLOAD_BYTES as usize],
++        };
++        // 记录已投递和预约已解除是两个时刻。接收成功才会把 completion 设回 None。
++        q.completion.as_mut().unwrap().queued = true;
++        q.publish(record).expect("空队列已为孩子预留位置")
++    });
++    if let Some(id) = waiter {
++        task::wake(id);
++    }
++}
++
++/// 以 `source` 为来源向队列 `id` 发送一条普通消息。`request` 在检查队列号和预约状态后才读取请求，
+ /// 可以来自内核，也可以从用户空间复制。成功入队返回 `Ok(())`，最多唤醒一名接收者。
+-/// 编号和复制错误原样传递，格式非法返回 `EINVAL`，队满返回 `EAGAIN`。
++/// 编号和复制错误原样传递，预约中返回 `EBUSY`，格式非法返回 `EINVAL`，队满返回 `EAGAIN`。
+ fn send(source: u64, id: u64, request: impl FnOnce() -> Result<Message, i64>) -> Result<(), i64> {
+     let waiter = QUEUES.with(|queues| {
+         let slot = live(queues, id)?;
+         let q = &mut queues[slot];
++        if q.completion.is_some() {
++            return Err(abi::EBUSY);
++        }
+         // 推迟取请求可以先报告队列本身的错误。有效前缀允许包含零，末尾补齐部分则必须全为零。
+         let message = request()?;
+         let length = message.payload_length as usize;
+@@ -210,6 +322,11 @@
+             };
+             task::with_current_space(|s| user_copy::copy_out(s, ptr, bytes))
+                 .map_err(user_copy::Error::errno)?;
++            // 通知已经完整写给接收者，这时解除预约，普通消息才能再次进入这个队列。
++            if record.kind == abi::MQ_RECORD_KIND_TASK_COMPLETION {
++                let c = q.completion.take().unwrap();
++                assert!(c.queued && c.child == record.source_task_id);
++            }
+             q.records.pop_front();
+             Ok(true)
+         })?;
+@@ -258,7 +375,7 @@
+ }
+ 
+ /// 把 `message` 指向的内核请求发往队列 `id`。`source` 为存活任务号或表示内核的 0。成功返回 0。
+-/// 身份、编号或消息非法返回 `-EINVAL`，队列过期、已满分别返回 `-EIDRM`、`-EAGAIN`。
++/// 身份、编号或消息非法返回 `-EINVAL`，队列过期、已预约、已满分别返回 `-EIDRM`、`-EBUSY`、`-EAGAIN`。
+ ///
+ /// # Safety
+ /// `message` 非空时须指向完整、已初始化、对齐且可读的内核消息，调用期间不得改动或释放。
+--- /dev/null
++++ lab10/src/resources.rs
+@@ -0,0 +1,51 @@
++//! 从链接脚本找到本次开机的可写 MiniFS 镜像。shell 自己也在这份镜像里。
++
++use crate::{diagnostic, elf_loader, minifs_user, sleep, stdio, task, time, uart_write};
++
++unsafe extern "C" {
++    /// 链接脚本标出的内存盘第一个字节。取符号地址就是传给挂载函数的缓冲区起点。
++    static __ramdisk_start: u8;
++    /// 有效镜像结束后的第一个地址，不包括链接脚本为整块内存盘预留的余量。
++    static __ramdisk_used_end: u8;
++}
++
++/// 用例卸载各自的镜像后，挂上供交互程序共用的课程镜像。
++/// 起止地址颠倒或挂载失败会停止启动，否则后续程序都在这块内存上读写。
++pub fn mount_course() {
++    let start = &raw const __ramdisk_start as usize;
++    let end = &raw const __ramdisk_used_end as usize;
++    let length = end.checked_sub(start).expect("镜像末端应在起点之后");
++    // 链接脚本给镜像留出可写内存，挂载期间由文件系统独占。
++    let rc = unsafe { minifs_user::oslab_minifs_mount(start as *mut u8, length as u64) };
++    assert_eq!(rc, 0, "挂载课程镜像失败");
++}
++
++/// 从当前根取出 `shell` 并把串口输入交给它。这个首任务由内核启动，后续命令才走 `spawn`。
++/// 运行到任务退出，回收后请求关机。镜像、任务槽或定时器等启动条件不满足时报告错误并停止。
++pub fn run_shell() -> ! {
++    // 只在闭包里借用文件字节。装载器将各段放进新地址空间，运行程序时不再持有文件借用。
++    let id = minifs_user::with_root(|fs| {
++        let elf = fs
++            .lookup(b"shell")
++            .expect("文件名应当合法")
++            .expect("课程镜像里缺少 shell");
++        task::available_id().expect("没有空闲任务槽或任务号");
++        let program = elf_loader::load(elf, &[b"shell"]).expect("装载 shell 失败");
++        Ok(task::create_joinable(program).expect("创建 shell 任务失败"))
++    })
++    .expect("还没有挂载课程镜像");
++
++    // 在调度前登记输入所有者，shell 第一次读命令时才有权限取字符。
++    stdio::set_stdin_owner(id).expect("无法把标准输入交给 shell");
++    sleep::start_production_preemption();
++    uart_write("OSLAB_INITIAL_TASK_READY\n");
++    task::run().expect("运行 shell 失败");
++    // 调度已经结束，先停止时钟打断，再回收首任务并读取它的退出状态。
++    time::disable_interrupts();
++    time::set_absolute(u64::MAX).expect("停止定时器失败");
++    let (status, _) = task::join(id).expect("回收 shell 失败");
++    uart_write("OSLAB_REFERENCE_EXIT status=");
++    diagnostic::decimal(status.unsigned_abs() as usize);
++    uart_write("\n");
++    crate::shutdown()
++}
+--- /dev/null
++++ lab10/src/spawn.rs
+@@ -0,0 +1,116 @@
++//! 用 cat notes 对照寄存器。a0 和 a1 描述文件名 cat，a2 指向 notes 的描述符，
++//! a3 是参数总数 2。孩子运行前还要把它的退出结果预约到 a4 指定的队列里。
++
++use crate::{abi, elf_loader, mq, minifs_user, stdio, task, trap::TrapFrame, user_copy};
++use alloc::vec::Vec;
++
++/// 从父任务的陷阱帧 `frame` 读取 a0 到 a3，按程序名、额外参数的顺序返回内核持有的字节数组。
++/// 这里不为参数补结尾 NUL。个数或总长超限返回 `E2BIG`，单项超长返回 `ENAMETOOLONG`，
++/// 格式错误返回 `EINVAL`，地址错误使用用户复制层的错误号。失败时已复制的临时数组自动释放。
++fn arguments(frame: &TrapFrame) -> Result<Vec<Vec<u8>>, i64> {
++    let argc = frame.x[13];
++    let length = frame.x[11];
++    // argc 包括程序名，范围是 1 到 32。只有程序名时，没有额外参数描述符，a2 必须是 0。
++    if argc > abi::USER_ARGC_MAX as usize {
++        return Err(abi::E2BIG);
++    }
++    if argc == 0 || argc == 1 && frame.x[12] != 0 || length == 0 {
++        return Err(abi::EINVAL);
++    }
++    if length > abi::MINIFS_NAME_BYTES as usize {
++        return Err(abi::ENAMETOOLONG);
++    }
++    task::with_current_space(|space| {
++        // a0 指向名称正文，a1 是字节数。先排除非 ASCII 字节，剩余名称规则留给 MiniFS 查找时检查。
++        let mut name = alloc::vec![0; length];
++        user_copy::copy_in(space, frame.x[10], &mut name).map_err(user_copy::Error::errno)?;
++        if !name.is_ascii() {
++            return Err(abi::EINVAL);
++        }
++
++        // 实际写栈时才补 NUL。检查总长时就得把每一个 NUL 计入 4096 字节。
++        let mut total = name.len() + 1;
++        let mut args = alloc::vec![name];
++        for index in 1..argc {
++            // argv[0] 就是文件名。余下的参数各用 16 字节，依次是地址、长度和保留字段。
++            let address = frame.x[12]
++                .checked_add((index - 1) * 16)
++                .ok_or(abi::EOVERFLOW)?;
++            // 描述符本身也是用户数据，先检查并复制完整 16 字节，再按小端序拆出两个整数和保留区。
++            let mut descriptor = [0; 16];
++            user_copy::copy_in(space, address, &mut descriptor)
++                .map_err(user_copy::Error::errno)?;
++            let pointer = u64::from_le_bytes(descriptor[..8].try_into().unwrap()) as usize;
++            let length = u32::from_le_bytes(descriptor[8..12].try_into().unwrap()) as usize;
++            if descriptor[12..].iter().any(|b| *b != 0) {
++                return Err(abi::EINVAL);
++            }
++            // 单项最多 255 字节，在分配内核缓冲区前先核对单项和总量上限。
++            if length > abi::USER_ARG_BYTES_MAX as usize {
++                return Err(abi::ENAMETOOLONG);
++            }
++            if total + length + 1 > abi::USER_ARG_TOTAL_BYTES_MAX as usize {
++                return Err(abi::E2BIG);
++            }
++            // 描述符中还包含另一个用户地址。取出正文后按 UTF-8 检查，允许空串，拒绝内嵌 NUL。
++            let mut bytes = alloc::vec![0; length];
++            user_copy::copy_in(space, pointer, &mut bytes).map_err(user_copy::Error::errno)?;
++            if !crate::argv_stack::valid_argument(&bytes) {
++                return Err(abi::EINVAL);
++            }
++            total += length + 1;
++            args.push(bytes);
++        }
++        Ok(args)
++    })
++}
++
++/// 按 `frame` 中的程序名和参数创建前台子任务，并为其预约 a4 指定的完成队列。
++/// 成功返回正的子任务号。身份、参数、队列、文件、ELF 或任务资源检查失败时返回正错误号。
++/// 失败不发布新任务，也不改变父任务的前台资格。
++pub(crate) fn spawn(frame: &TrapFrame) -> Result<u64, i64> {
++    // 所有者取自当前任务。预先检查参数、队列和前台资格，只有当前读者才有权移交标准输入。
++    let owner = task::current_id().ok_or(abi::EPERM)?;
++    let args = arguments(frame)?;
++    let queue = frame.x[14] as u64;
++    mq::validate_completion(owner, queue)?;
++    if !stdio::owns_stdin(owner) {
++        return Err(abi::EBUSY);
++    }
++    // 查到的 ELF 是镜像里的借用。装载器把程序段复制进独立用户页，孩子运行时无需继续借用根。
++    minifs_user::with_root(|fs| {
++        let elf = fs
++            .lookup(&args[0])
++            .map_err(|_| abi::EINVAL)?
++            .ok_or(abi::ENOENT)?;
++        // 先查可用槽和下一个任务号，不占用编号。任务号耗尽报告溢出，槽用尽则报告资源不足。
++        task::available_id().map_err(|e| {
++            if e == task::Error::IdExhausted {
++                abi::EOVERFLOW
++            } else {
++                abi::ENOMEM
++            }
++        })?;
++        // args 持有每个字符串的实际存储，装载器只需临时借用各段字节来填写孩子的用户栈。
++        let slices: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
++        let program = elf_loader::load(elf, &slices).map_err(|e| match e {
++            elf_loader::Error::Elf(_) => abi::ENOEXEC,
++            elf_loader::Error::Arguments => abi::E2BIG,
++            _ => abi::ENOMEM,
++        })?;
++
++        // 队列预约失败时，create_transaction 会回收还没入队的程序。
++        // 只要预约成功，交出输入和把任务放进就绪队列都不会再失败。
++        task::create_transaction(program, |child| {
++            mq::reserve_completion(owner, queue, child)?;
++            stdio::change_stdin_owner(child);
++            Ok(())
++        })
++        // 保留回调返回的具体队列错误，任务层的其他错误换成用户接口约定的错误号。
++        .map_err(|e| match e {
++            task::Error::Commit(errno) => errno,
++            task::Error::IdExhausted => abi::EOVERFLOW,
++            _ => abi::ENOMEM,
++        })
++    })
++}
+--- lab9/src/stdio.rs
++++ lab10/src/stdio.rs
+@@ -136,10 +136,20 @@
+     })
+ }
+ 
+-/// 任务 `id` 退出时，只有它仍持有前台才撤销读者。此后没有任务能读，直到内核再次指定。
++/// 任务 `id` 退出时，若仍持有前台，则根据尚存的通知预约交还输入。
++/// 没有关联的父任务就撤销读者，后台任务退出不会改变当前归属。
+ pub fn on_task_exit(id: u64) {
+-    // 后台任务退出不能使前台任务正在等待的 read 失效。
++    // 此时退出通知还未投递。先交回前台，父任务收到结果后才能立即读取下一条命令。
+     if owns_stdin(id) {
+-        change_stdin_owner(0);
++        change_stdin_owner(crate::mq::foreground_parent(id).unwrap_or(0));
+     }
+ }
++
++/// 撤销 `owner` 为 `child` 预约的完成通知后，若孩子仍在前台且父任务仍存活，就把输入交还给父任务。
++/// 撤销只影响通知和输入归属，孩子仍可继续运行。
++pub fn completion_cancelled(owner: u64, child: u64) {
++    // 父任务退出时也会删除自己的队列，不能把前台交还给一个已经退出的任务。
++    if owns_stdin(child) && task::is_live(owner) {
++        change_stdin_owner(owner);
++    }
++}
+--- lab9/src/syscall.rs
++++ lab10/src/syscall.rs
+@@ -8,7 +8,7 @@
+ pub fn dispatch(frame: &mut TrapFrame) {
+     // x[17] 对应 a7，x[10] 起依次为 a0、a1 等。先读参数，最后才用结果覆盖原来的 a0。
+     let number = frame.x[17];
+-    let [a0, a1, a2]: [usize; 3] = frame.x[10..13].try_into().unwrap();
++    let [a0, a1, a2, a3] = frame.x[10..14].try_into().unwrap();
+     // ecall 占 4 字节。即使调用号未知，返回时也要越过它。
+     frame.sepc += 4;
+     let result = match number {
+@@ -20,20 +20,22 @@
+         abi::SYS_YIELD => Ok(0),
+         abi::SYS_READ => crate::stdio::read_stdin(a0, a1, a2),
+         abi::SYS_WRITE => crate::stdio::write(a0, a1, a2),
+-        // 睡眠直接使用帧内的用户参数，阻塞和恢复后的结果处理交给睡眠服务。
+-        abi::SYS_SLEEP => crate::sleep::sleep(frame).map(|_| 0),
++        // 只有当前任务才可以登记定时等待。没有任务上下文的请求会落入下方的未知调用分支。
++        abi::SYS_SLEEP if task::current_id().is_some() => crate::sleep::sleep(frame).map(|_| 0),
+         // 同一类调用共用入口，具体参数所指的用户内存在各服务中按当前地址空间检查。
+         abi::SYS_MQ_CREATE..=abi::SYS_MQ_DESTROY => crate::mq::dispatch(number, a0 as u64, a1),
+         // 基础操作和扩展操作占用两段调用号，只将这两段交给文件系统。
+         abi::SYS_FILE_CREATE..=abi::SYS_FILE_WRITE
+         | abi::SYS_FILE_NEXT..=abi::SYS_FILE_RENAME => {
+-            crate::minifs_user::dispatch(number, [a0, a1, a2, frame.x[13]])
++            crate::minifs_user::dispatch(number, [a0, a1, a2, a3])
+         }
++        // 启动程序还要读取 a4 中的完成队列号，因此直接把保存的寄存器帧交给它。
++        abi::SYS_SPAWN => crate::spawn::spawn(frame).map(|id| id as usize),
+         _ => Err(abi::ENOSYS),
+     };
+ 
+     // 内部函数用正的错误号。写入 a0 时取负，成功值保持原样。
+-    frame.x[10] = result.unwrap_or_else(|e| (-e as isize) as usize);
++    frame.x[10] = result.unwrap_or_else(|errno| (-errno as isize) as usize);
+     // 先写好返回值再换栈，等任务恢复时由汇编还原 a0。
+     if number == abi::SYS_YIELD {
+         task::yield_current();
+--- lab9/src/task.rs
++++ lab10/src/task.rs
+@@ -95,6 +95,8 @@
+     NotJoinable,
+     /// 开始运行时没有可执行的任务。若还有等待者，调度器会先等它醒来。
+     NoRunnable,
++    /// 装载后、入队前的回调拒绝创建。携带它报告的正错误号。
++    Commit(i64),
+ }
+ 
+ /// 任务被挂起的原因。只有匹配的事件能让它重新入队。
+@@ -213,7 +215,34 @@
+ /// 接管已装载的 `program`，成功返回非零任务号。退出后保留结果，等待 `join` 取走。
+ /// 槽满或编号用尽时释放程序资源并返回相应错误。
+ pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
+-    let prepared = available_id();
++    // 内核直接创建无需移交前台，回调总是成功。最后的 true 要求保留退出结果。
++    create_inner(program, |_| Ok(()), true)
++}
++
++/// 为 `spawn` 创建退出后可自动回收的任务。`program` 已装好，`commit` 接收候选任务号，
++/// 先预约完成通知，再移交前台。两步都成功后才把孩子放进就绪队列并返回新号。
++/// 检查或回调失败时释放程序并返回错误，回调须自行保证失败不留下部分交接。
++pub fn create_transaction(
++    program: LoadedProgram,
++    commit: impl FnOnce(u64) -> Result<(), i64>,
++) -> Result<u64, Error> {
++    // 把前台交接交给回调。false 允许子任务在发布退出通知后自动回收。
++    create_inner(program, commit, false)
++}
++
++/// 把 `program` 交给一个新任务。`commit` 在入队前至多运行一次，不能在其中创建其他任务。
++/// `joinable` 决定退出后是否保留结果。成功返回新号，检查或回调失败时回收程序并返回错误。
++fn create_inner(
++    program: LoadedProgram,
++    commit: impl FnOnce(u64) -> Result<(), i64>,
++    joinable: bool,
++) -> Result<u64, Error> {
++    // commit 可能唤醒原来的前台任务，它自己也要查调度表。
++    let prepared = (|| {
++        let id = available_id()?;
++        commit(id).map_err(Error::Commit)?;
++        Ok(id)
++    })();
+     let id = match prepared {
+         Ok(id) => id,
+         Err(e) => {
+@@ -230,7 +259,7 @@
+             id,
+             state: TaskState::Runnable,
+             terminal: None,
+-            retain_until_join: true,
++            retain_until_join: joinable,
+             context: KernelContext::entry(task_entry, top),
+             wait: Wait::None,
+             program,
+@@ -294,6 +323,11 @@
+ /// 等待任务 `id` 并回收它，成功返回状态和原因。一次只调度一轮，目标退出即可取结果，即使别的任务还在循环。
+ /// 未知或已回收的编号报 `NotJoinable`，无法继续运行时将调度错误交给调用者。
+ pub fn join(id: u64) -> Result<(i32, u32), Error> {
++    // spawn 的孩子平时自动回收。有人等它时先留住，若等待失败要恢复原来的决定。
++    let previous = SCHEDULER.with(|state| {
++        let task = state.find(id).ok_or(Error::NotJoinable)?;
++        Ok(core::mem::replace(&mut task.retain_until_join, true))
++    })?;
+     loop {
+         // 先复制已保存的终态，再解除保留。此后回收可以清空整个任务槽。
+         let result = SCHEDULER.with(|state| {
+@@ -307,8 +341,13 @@
+             reap_exited();
+             return Ok(result);
+         }
+-        // 目标还没结束。退出借用后再调度，否则下一个任务无法访问同一张表。
+-        run_once()?;
++        // 未能继续调度时撤销本次等待造成的改动，保持原有的自动回收策略。
++        if let Err(error) = run_once() {
++            SCHEDULER.with(|state| {
++                state.find(id).expect("等待中的任务").retain_until_join = previous;
++            });
++            return Err(error);
++        }
+     }
+ }
+ 
+@@ -586,32 +625,42 @@
+     })
+ }
+ 
+-/// 结束当前任务，`status` 是系统调用从 a0 取出的低八位退出码，原因为 1。不再返回用户程序。
++/// 结束当前任务，`status` 是系统调用从 a0 取出的低八位退出码，原因为 1。完成通知也使用这个状态。不再返回用户程序。
+ pub fn exit_current_with_status(status: i32) -> ! {
+-    // 1 标记主动退出，允许 join 把 status 当作用户提供的退出码。
+-    exit(status, 1)
+-}
+-
+-/// 当前任务因同步异常终止，`status` 为 128 加异常码低八位，`join` 看到原因 2。不再返回。
++    // 两个 status 分别留给 join 和消息队列。正常退出时两边收到相同的低八位。
++    exit(status, status, oslab_abi::MQ_COMPLETION_REASON_NORMAL_EXIT)
++}
++
++/// 当前任务因同步异常终止，`status` 为 128 加异常码低八位，`join` 看到原因 2。完成通知另用 -1 作状态。不再返回。
+ pub fn exit_current_with_task_trap(status: i32) -> ! {
+-    // 2 标记异常结束，即使 status 恰好落在正常退出码的范围内仍可区分。
+-    exit(status, 2)
++    // join 仍能看到按异常码计算的状态，完成消息则按约定统一写入 -1。
++    exit(status, -1, oslab_abi::MQ_COMPLETION_REASON_TASK_TRAP)
+ }
+ 
+ /// 将 `status` 留给 `join`，`reason` 区分正常退出和任务异常。
++/// 按预约投递完成通知时使用 `completion_status`，保证通知和等待接口各自的异常约定。
+ /// 永久交出处理器。此处还在任务栈上，回收工作留给换栈后的调用者。
+-fn exit(status: i32, reason: u32) -> ! {
++fn exit(status: i32, completion_status: i32, reason: u32) -> ! {
+     let id = current_id().unwrap();
+     SCHEDULER.with(|state| {
+         let slot = state.current.unwrap();
+         let task = state.task(slot);
+-        // 把状态和原因留在任务表中。此后即使任务还占着槽也不再运行。
+-        task.terminal = Some((status, if reason == 1 { 1 } else { 2 }));
++        // 先标出终态。其他模块在清理任务资源时再查询它，应该已经看到 Exited。
++        task.terminal = Some((
++            status,
++            if reason == oslab_abi::MQ_COMPLETION_REASON_NORMAL_EXIT {
++                1
++            } else {
++                2
++            },
++        ));
+         task.state = TaskState::Exited;
+         task.wait = Wait::None;
+     });
+     // 交还前台时可能要唤醒另一个任务，回调之前必须把调度表还回去。
+     crate::stdio::on_task_exit(id);
++    // 先处理前台归属，再让父任务收到通知。最后清理退出者自己的队列。
++    crate::mq::complete_task(id, completion_status, reason);
+     crate::mq::on_task_exit(id);
+     switch_current();
+     unreachable!("退出任务不能再被调度")
+--- lab9/src/time.rs
++++ lab10/src/time.rs
+@@ -74,3 +74,12 @@
+         Err(result.error)
+     }
+ }
++
++/// 退出调度循环时，关闭 SIE，再清掉时钟使能位 STIE。
++pub fn disable_interrupts() {
++    unsafe {
++        // 先清 SIE，避免在修改 STIE 的过程中又进入一次中断处理。
++        asm!("csrci sstatus, 2", options(nostack));
++        asm!("csrc sie, {mask}", mask = in(reg) 1usize << 5, options(nostack));
++    }
++}

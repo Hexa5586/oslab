@@ -1,0 +1,65 @@
+--- lab10/src/main.c
++++ lab11/src/main.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 让 files 留下 notes。接下来可以在 shell 中启动 cat 来读这个文件。
++ * @brief 综合测试结束后，挂载另一份供串口交互的课程镜像。
+  */
+ 
+ #include "kernel.h"
+@@ -63,17 +63,18 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 检查按名启动和子任务完成通知，随后进入能运行 cat 的交互环境。 */
++/** @brief 检查一连串应用的运行和资源回收，再启动可交互的 shell。 */
+ _Noreturn void oslab_main(void) {
+-    /* 前台任务等待输入或子任务时要交出处理器，先启用调度再启动程序。 */
++    /* 从同一内核连续启动多个程序，才能发现上一个任务遗留的页、消息或输入归属。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+     /* 下面的任务可以因时钟中断暂时离开处理器。 */
+     timer_start();
+-    oslab_judge_lab_10_testcase();
++    oslab_judge_lab_11_testcase();
+     /* 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。 */
+     oslab_judge_lab_9_group_extensions_testcase();
+-    oslab_printf("[实验十] 出现 shell 提示符后输入 cat notes 读文件，输入 exit 关机。\n");
++    oslab_printf(
++        "[实验十一] 出现 shell 提示符后输入 editor notes 新建文件，回到 shell 后输入 exit 关机。\n");
+     services_run_shell();
+ }
+--- lab10/src/services.c
++++ lab11/src/services.c
+@@ -2,8 +2,8 @@
+  * @brief 前台输入从 shell 交给它启动的程序。子任务退出或通知撤销后，再还给 shell。
+  */
+ #include "services.h"
++#include <kernel-c.h>
+ #include "argv_stack.h"
+-#include <kernel-c.h>
+ 
+ /** @brief 当前获准读取串口的任务号。开机时为 0，表示暂时没有前台读者。 */
+ static uint64_t stdin_owner;
+@@ -275,15 +275,15 @@
+ }
+ 
+ /**
+- * @brief 挂载课程镜像，先运行 files 创建 notes，再启动第一个前台程序 shell。
+- * 准备或调度失败时报告内核错误，调度结束后回收 shell、打印退出状态并关机，不再返回。
++ * @brief 启动第一个前台程序 shell。以后由 shell 根据输入的命令调用 spawn。
++ * 装入可选程序失败仍可继续。必需的启动或调度步骤失败时报告内核错误，正常结束后关机，不再返回。
+  */
+ _Noreturn void services_run_shell(void) {
+     /* 先把链接进内核的镜像挂为本次运行的根，接下来运行的程序和 shell 共用这份可写镜像。 */
+     services_mount_course();
+-    /* files 创建的 notes 留给稍后在 shell 中输入的 cat notes。 */
+-    if (teaching_run("files"))
+-        kernel_fail("未能创建 notes");
++    /* 测试已经结束。用普通的文件调用把 play 放进本次开机的镜像。 */
++    if (teaching_run("install-play"))
++        oslab_printf("没能装入 play，仍可以使用 shell 的其他命令。\n");
+     const uint8_t *elf;
+     uint64_t length, id;
+     /** @brief 镜像中的程序名，同时作为首个用户参数。传给查找和装载时都要扣掉 C 字符串末尾的 NUL。 */

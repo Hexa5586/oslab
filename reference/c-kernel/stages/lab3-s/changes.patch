@@ -1,0 +1,261 @@
+--- lab2/src/kernel.h
++++ lab3-s/src/kernel.h
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 串口、关机和出错时共用的处理函数。
++ * @brief 内核里的地址、寄存器和陷阱帧。汇编按相同的字节偏移读写这份现场。
+  */
+ 
+ #ifndef REFERENCE_KERNEL_H
+@@ -34,4 +34,42 @@
+  */
+ void uart_write(const void *bytes, size_t length);
+ 
++/** @brief trap.S 在内核栈上留出 304 字节。37 个双字共 296 字节，末尾补齐到 16 字节的倍数。 */
++struct trap_frame {
++    uint64_t x[32], /**< x[n] 在偏移 8n。x2 保存被打断的 sp，x5 保存 t0。 */
++        sstatus,    /**< +256。第 8 位 SPP 为 1 表示来自 S 态，为 0 表示来自 U 态。 */
++        sepc,       /**< +264。sret 恢复的指令地址，时钟中断返回时保持原值。 */
++        scause,     /**< +272。最高位为 1 表示中断，为 0 表示同步异常。其余位是原因码。 */
++        stval,      /**< +280。例如，缺页时可在这里找到出错地址。 */
++        kernel_sp;  /**< +288。仅运行 S 态代码，汇编将这一格置零。 */
++} __attribute__((aligned(16)));
++
++/* 和 trap.S 中的 sd、ld 对照。只看总大小，发现不了两个字段写反了。 */
++_Static_assert(offsetof(struct trap_frame, sstatus) == 256, "sstatus 的偏移须与汇编一致");
++_Static_assert(offsetof(struct trap_frame, sepc) == 264, "sepc 的偏移须与汇编一致");
++_Static_assert(offsetof(struct trap_frame, scause) == 272, "scause 的偏移须与汇编一致");
++_Static_assert(offsetof(struct trap_frame, stval) == 280, "stval 的偏移须与汇编一致");
++_Static_assert(offsetof(struct trap_frame, kernel_sp) == 288, "kernel_sp 的偏移须与汇编一致");
++_Static_assert(sizeof(struct trap_frame) == 304, "陷阱帧须与汇编一致");
++
++/**
++ * @brief 读取本 hart 可见的 time 计数器，本机每毫秒走 10000 拍。
++ * @return 采样时的 64 位绝对拍数，每拍 100 纳秒。
++ */
++static inline uint64_t ticks_now(void) {
++    uint64_t n;
++    /* rdtime 读取的是持续运行的硬件计数器，即使还没打开时钟中断也会增加。 */
++    __asm__ volatile("rdtime %0" : "=r"(n));
++    return n;
++}
++
++/** @brief 把 stvec 指向汇编入口。先安装入口，再允许时钟中断。 */
++void trap_install(void);
++
++/**
++ * @brief 取得自本次启动以来分派函数已处理的时钟中断次数。
++ * @return 软件计数，从 0 起。本次练习收到第 3 次后停止预约。
++ */
++unsigned clock_count(void);
++
+ #endif
+--- lab2/src/main.c
++++ lab3-s/src/main.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 传入 7 和 9，分别看看外部函数调用了几次我们的回调。
++ * @brief 在 S 态打断一个循环三次。开中断前先装好陷阱入口。
+  */
+ 
+ #include "kernel.h"
+@@ -62,72 +62,28 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 调用另一个编译单元里的加法。
+- * @param value 原始输入，本例用 7 和 9。
+- * @return value 加 5。
+- */
+-extern uint64_t oslab_linking_external_add(uint64_t value);
+-
+-/** @brief 让库函数反过来调用内核提供的函数。
+- * @param value 传给库的原始值。
+- * @param callback 接收 value 加 1 的函数，必须可调用并返回一个 64 位无符号数。
+- * @return 回调的返回值再加 2。
+- */
+-extern uint64_t oslab_linking_external_callback(uint64_t value, uint64_t (*callback)(uint64_t));
+-
+-/** @brief 本次输入实际触发的回调次数。每次调用外部函数前清零。 */
+-static unsigned calls;
+-
+-/** @brief 记下一次回调并计算乘积。
+- * @param x 外部函数已经加过 1 的值。
+- * @return x 的三倍，外部函数还会对这个结果加 2。
+- */
+-static uint64_t triple(uint64_t x) {
+-    /* 库只负责加一和最后加二。在乘三的这一步计数，才能发现库重复调用回调。 */
+-    ++calls;
+-    return x * 3;
+-}
+-
+-/** @brief 让同一输入走直接调用和回调两条路，同时核对返回值与调用次数。
+- * @param x 传给两条路径的原始整数。本例选小数值便于心算。
+- */
+-static void try_input(uint64_t x) {
+-    /* 每个输入单独计数，即使两次回调返回相同的值也能发现多调用。 */
+-    calls = 0;
+-    uint64_t direct = oslab_linking_external_add(x);
+-    uint64_t back = oslab_linking_external_callback(x, triple);
+-    oslab_printf("x=%u direct=%u callback=%u calls=%u\n", (unsigned)x, (unsigned)direct,
+-                 (unsigned)back, calls);
+-    if (direct != x + 5 || back != (x + 1) * 3 + 2 || calls != 1)
+-        kernel_fail("检查回调的参数和次数");
+-}
+-
+-/** @brief 分别试用外部函数、回调、固件时钟和内核堆，再进入本组测试。 */
++/** @brief 只在 S 态观察三次时钟中断，结束时恢复原有的使能状态。 */
+ _Noreturn void oslab_main(void) {
+-    /* 连续试两个输入可以发现回调写死了结果，或把上次的次数也算了进来。 */
+-    try_input(7);
+-    try_input(9);
+-
+-    /* 先确认 TIME 可用。约好一秒后的中断，随即把期限移到最大值。 */
+-    OslabSbiRet time = oslab_sbi_base_probe_extension(0x54494d45);
+-    if (time.error || !time.value)
+-        kernel_fail("没有可用的 TIME 扩展");
+-    uint64_t now;
+-    __asm__ volatile("rdtime %0" : "=r"(now));
+-    if (oslab_sbi_time_set_timer(now + 10000000).error ||
+-        oslab_sbi_time_set_timer(UINT64_MAX).error)
+-        kernel_fail("设置 TIME 失败");
+-
+-    /* 试写刚分到的最后一个字节。归还后只用读回的数。 */
+-    volatile uint8_t *bytes = oslab_heap_alloc(32, 16);
+-    if (!bytes)
+-        kernel_fail("分配失败");
+-    bytes[31] = 90;
+-    unsigned last = bytes[31];
+-    oslab_heap_free((void *)bytes);
+-    oslab_printf("TIME available, bytes[31]=%u\n", last);
+-    if (last != 90)
+-        kernel_fail("堆对象读回错误");
+-    oslab_judge_lab_2_testcase();
++    /* 先保存并关闭中断，装好陷阱入口和定时器后再打开，避免第一拍落到旧入口。 */
++    uint64_t old_status, old_sie;
++    __asm__ volatile("csrrci %0, sstatus, 2\ncsrr %1, sie"
++                     : "=r"(old_status), "=r"(old_sie)::"memory");
++    trap_install();
++    oslab_printf("before: ticks=%u\n", clock_count());
++    /* 10 MHz 下，一万拍是一毫秒。一秒后仍没数到三也要退出，留下读数。 */
++    uint64_t start = ticks_now();
++    if (oslab_sbi_time_set_timer(start + 10000).error)
++        kernel_fail("TIME 设置失败");
++    __asm__ volatile("csrw sie, %0\ncsrsi sstatus, 2" ::"r"(UINT64_C(32)) : "memory");
++    while (clock_count() < 3 && ticks_now() - start < 10000000)
++        __asm__ volatile("nop");
++    irq_off();
++    /* 撤掉期限，再恢复进来时的两个中断开关。 */
++    if (oslab_sbi_time_set_timer(UINT64_MAX).error)
++        kernel_fail("取消 TIME 失败");
++    __asm__ volatile("csrw sie, %0" ::"r"(old_sie) : "memory");
++    if (old_status & 2)
++        __asm__ volatile("csrsi sstatus, 2" ::: "memory");
++    oslab_printf("after: ticks=%u\n", clock_count());
+     kernel_shutdown();
+ }
+--- /dev/null
++++ lab3-s/src/trap.S
+@@ -0,0 +1,53 @@
++/* 本阶段只打断 S 态。沿用当前内核栈，不必猜用户 sp 指向哪里。 */
++    .section .text.oslab_trap,"ax",@progbits
++    .option push
++    .option norelax
++    .option norvc
++    .balign 4
++    .globl oslab_trap_entry
++    .type oslab_trap_entry,@function
++    /* 32 个寄存器和 5 个双字共 296 字节，补 8 字节保持调用边界 16 字节对齐。 */
++    .equ FRAME_SIZE, 304
++/** @brief 本阶段只在 S 态处理中断，直接沿用当前内核栈。
++ * 把保存现场的首地址放入 a0 交给分派函数，恢复后从 sepc 继续执行。
++ */
++oslab_trap_entry:
++    addi sp, sp, -FRAME_SIZE
++    /* x5 是 t0，先保存它，才能借来算出被打断时的 x2。 */
++    sd t0, 40(sp)
++    addi t0, sp, FRAME_SIZE
++    sd t0, 16(sp)
++    sd zero, 0(sp)
++    sd zero, 288(sp)          /* 下一阶段用这一格记内核栈顶。 */
++
++    /* .irp 让汇编器逐个代入编号。x2、x5 在上面单独保存过。 */
++    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++        sd x\n, (\n * 8)(sp)
++    .endr
++    /* 按帧的字段顺序保存状态、返回地址、原因和附加信息。出错时可以用 sepc 定位指令。 */
++    csrr t0, sstatus
++    sd t0, 256(sp)
++    csrr t0, sepc
++    sd t0, 264(sp)
++    csrr t0, scause
++    sd t0, 272(sp)
++    csrr t0, stval
++    sd t0, 280(sp)
++
++    mv a0, sp
++    call oslab_trap_dispatch
++
++    /* scause、stval 供处理时查询，返回只需要状态和执行位置。 */
++    ld t0, 256(sp)
++    csrw sstatus, t0
++    ld t0, 264(sp)
++    csrw sepc, t0
++    .irp n,1,3,4,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++        ld x\n, (\n * 8)(sp)
++    .endr
++    ld t0, 40(sp)
++    ld sp, 16(sp)             /* 再早一步，就失去了这张帧的基址。 */
++    sret
++    .size oslab_trap_entry, .-oslab_trap_entry
++    .option pop
++    .section .note.GNU-stack,"",@progbits
+--- /dev/null
++++ lab3-s/src/trap.c
+@@ -0,0 +1,46 @@
++/** @file
++ * @brief 时钟打断 S 态的代码。我们只改计数和下一次中断的时刻，sepc 留给 sret 原样用。
++ */
++
++#include "kernel.h"
++
++/** @brief trap.S 提供的硬件入口。按寄存器编号保存现场，调用分派函数，再按帧中指定的位置 sret。 */
++extern void oslab_trap_entry(void);
++
++/**
++ * @brief 核对来自 S 态的时钟中断并更新计数，来源不符或固件设置失败就停机。
++ * @param frame 汇编保存在内核栈上的现场。这里只读，保留原 sepc。
++ */
++void oslab_trap_dispatch(struct trap_frame *frame);
++
++/** @brief 每收到一次 S 态时钟中断加一。volatile 让主循环每次都重新读这个共享计数。 */
++static volatile unsigned ticks;
++
++/** @brief 把 stvec 指向汇编入口。先安装入口，再允许时钟中断。 */
++void trap_install(void) {
++    /* 入口按 4 字节对齐，stvec 最低两位为零，时钟中断会直接进入这个地址。 */
++    __asm__ volatile("csrw stvec, %0" ::"r"(oslab_trap_entry) : "memory");
++}
++
++/**
++ * @brief 每次都重新读取可能刚被中断更新的计数。
++ * @return 本次启动以来已处理的 S 态时钟中断次数，从 0 起计。
++ */
++unsigned clock_count(void) {
++    /* 每次调用都读 volatile 计数。主循环等待期间，只有中断处理函数会增加它。 */
++    return ticks;
++}
++
++/**
++ * @brief 核对来自 S 态的时钟中断并更新计数，来源不符或固件设置失败就停机。
++ * @param frame 汇编保存在内核栈上的现场。这里只读，保留原 sepc。
++ */
++void oslab_trap_dispatch(struct trap_frame *frame) {
++    if (!(frame->sstatus & 0x100u) || frame->scause != ((UINT64_C(1) << 63) | 5))
++        kernel_fail("预期在 S 态收到时钟中断");
++    /* 前两次各在约 1 毫秒后再来一次。第 3 次将期限推到最大值，保留 sepc 原值。 */
++    ++ticks;
++    uint64_t next = ticks < 3 ? ticks_now() + 10000 : UINT64_MAX;
++    if (oslab_sbi_time_set_timer(next).error)
++        kernel_fail("TIME 设置失败");
++}

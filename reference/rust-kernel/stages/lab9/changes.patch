@@ -1,0 +1,437 @@
+--- lab9-mount/src/main.rs
++++ lab9/src/main.rs
+@@ -1,5 +1,5 @@
+ #![no_std]
+-//! 先在内核里找到 cat 的前四个字节，再试 26 次换根。
++//! 挂载一次内存盘，让前一个程序留下文件，再让 cat 读回来。
+ 
+ extern crate alloc;
+ 
+@@ -31,6 +31,9 @@
+ mod time;
+ mod trap;
+ mod uart;
++mod teaching {
++    include!(concat!(env!("OSLAB_TEACHING_DIR"), "/kernel-rust.rs"));
++}
+ mod user_brk;
+ mod user_copy;
+ mod user_entry;
+@@ -63,58 +66,32 @@
+     runtime::oslab_kernel_panic()
+ }
+ 
+-unsafe extern "C" {
+-    /// 链接脚本标出的课程内存盘首字节。挂载期间由文件系统独占这片内存。
+-    static mut __ramdisk_start: u8;
+-    /// 有效镜像的尾后地址，不包括内存盘预留区中尚未使用的部分。
+-    static __ramdisk_used_end: u8;
+-}
+-
+-/// 按链接脚本给出的有效长度挂载，成功返回 0。长度计算失败或镜像非法返回 -22。
+-fn mount_course() -> i32 {
+-    let start = &raw mut __ramdisk_start;
+-    let end = &raw const __ramdisk_used_end as usize;
+-    // 先做受检减法，防止颠倒的地址变成一个巨大的无符号长度。
+-    let Some(len) = end.checked_sub(start as usize) else {
+-        return -22;
+-    };
+-    unsafe { lab_api::oslab_minifs_mount(start.cast(), len as u64) }
+-}
+-
+-/// 查目录中的 `cat`，打印返回码和文件长度。若有足够数据，再在本次挂载期间读出 ELF 的前四字节。
+-fn show_cat() {
+-    let mut p: *const u8 = core::ptr::null();
+-    let mut n = 0u64;
+-    let rc = unsafe {
+-        lab_api::oslab_minifs_lookup(b"cat".as_ptr(), 3, &mut p, &mut n)
+-    };
+-    let _ = console::oslab_println!("cat lookup={} bytes={}", rc, n);
+-    // 确认借到的区域至少覆盖四字节，才能临时构造切片。
+-    if rc == 0 && !p.is_null() && n >= 4 {
+-        let b = unsafe { core::slice::from_raw_parts(p, 4) };
+-        let _ = console::oslab_println!(
+-            "{:x} {:x} {:x} {:x}", b[0], b[1], b[2], b[3]
+-        );
+-    }
+-}
+-
+-/// 借用课程内存盘，查出 cat 的前四个字节，再单独测试挂载和换根。
++/// 在一次挂载中让两个任务先写后读，再分别运行基础文件操作与选做检查。
+ #[unsafe(no_mangle)]
+ pub extern "C" fn oslab_main() -> ! {
+-    // 这一步只从内核查目录。查到的指针借自镜像，必须在卸载前读完。
++    // 试跑函数负责装入程序。两次任务共享的文件来自同一片内存，不能在中间换根。
+     trap::install();
+     assert_eq!(unsafe { crate::pages::map_pool() }, 0);
+     sleep::start_production_preemption();
+-    let rc = mount_course();
+-    let _ = console::oslab_println!("mount={}", rc);
+-    if rc == 0 {
+-        show_cat();
+-        let rc = unsafe { lab_api::oslab_minifs_unmount() };
+-        let _ = console::oslab_println!("unmount={}", rc);
+-        assert_eq!(rc, 0);
++    unsafe extern "C" {
++        /// 链接脚本标出的课程内存盘首字节。挂载期间由文件系统独占这片内存。
++        static mut __ramdisk_start: u8;
++        /// 有效镜像的尾后地址，不包括内存盘预留区中尚未使用的部分。
++        static __ramdisk_used_end: u8;
+     }
+-    assert_eq!(rc, 0);
+-    unsafe { lab_api::oslab_judge_lab_9_group_mount_testcase() };
++    let start = &raw mut __ramdisk_start;
++    let bytes = (&raw const __ramdisk_used_end as usize) - start as usize;
++    unsafe {
++        assert_eq!(lab_api::oslab_minifs_mount(start.cast(), bytes as u64), 0);
++        // files 删除后又重建 notes。同一次挂载里，cat 应该读到重建后的内容。
++        let result = teaching::run("files").and_then(|_| teaching::run("cat-notes"));
++        // 用例会挂载各自的小镜像，先卸载这份。
++        assert_eq!(lab_api::oslab_minifs_unmount(), 0);
++        result.expect("检查文件内容和任务退出值");
++    }
++    unsafe { lab_api::oslab_judge_lab_9_testcase() };
++    // 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。
++    unsafe { lab_api::oslab_judge_lab_9_group_extensions_testcase() };
+     shutdown()
+ }
+ 
+--- lab9-mount/src/minifs.rs
++++ lab9/src/minifs.rs
+@@ -1,5 +1,5 @@
+ //! MiniFS 直接在借来的镜像上操作。每个文件项有 64 字节，最后 8 字节记录数据槽的起点和容量。
+-//! 先只做挂载和查找。检查完所有槽以后，才能把文件位置交给调用者。
++//! 删除文件时要留下这两个数，下一次创建还得靠它们找到空位。
+ 
+ use oslab_abi as abi;
+ 
+@@ -14,6 +14,9 @@
+ /// 数据区起点偏移和各槽容量的对齐单位，均为 4096 字节的整数倍。
+ const ALIGN: usize = abi::MINIFS_DATA_ALIGNMENT as usize;
+ 
++/// 选做接口共用的 56 字节记录。按小端序逐字段填入，再按字节写给用户，允许目的地址未对齐。
++pub(crate) type FileInfoBytes = [u8; size_of::<abi::oslab_file_info>()];
++
+ // 下列偏移都从当前文件项的第 0 字节算起。
+ /// 文件实际长度的起点，字段占 4 字节，以小端序记录字节数。
+ const FILE_LENGTH: usize = 4;
+@@ -29,10 +32,16 @@
+ pub enum Error {
+     /// 头、填充、文件项状态或槽边界不符合格式，无法安全使用整张镜像。
+     Image,
+-    /// 两个已用文件项有完全相同的名称，无法唯一确定文件位置。
++    /// 挂载遇到重名文件，或创建、改名时目标名已被其他文件占用。
+     Duplicate,
+     /// 名称的长度、字符或镜像中名称区的补零不符合格式。
+     Name,
++    /// 没有容量符合要求的空闲普通槽，无法新建文件。
++    NoSpace,
++    /// 名称合法，但当前根中没有对应的已用文件项。
++    NotFound,
++    /// 新文件内容超过这个文件自己的槽容量，不能继续写入。
++    TooLarge,
+ }
+ 
+ /// 一次文件操作所用的镜像及布局。生命周期 `'a` 限定这份独占借用，镜像仍归挂载者所有。
+@@ -41,7 +50,7 @@
+     pub(crate) image: &'a mut [u8],
+     /// 文件项总数，包含空项。合法槽号从 0 开始，小于 `count`。
+     pub(crate) count: usize,
+-    /// 镜像头规定的普通槽容量，单位为字节。校验时核对它是否按页对齐。
++    /// 镜像头规定的普通槽容量，单位为字节。新建文件时按此值挑选空槽。
+     pub(crate) ordinary_capacity: usize,
+ }
+ 
+@@ -206,6 +215,62 @@
+         }))
+     }
+ 
++    /// 按已用槽号 `index` 生成文件信息副本。前两个小端 32 位数分别是名称字节数和文件字节数，
++    /// 接着存放名称。用户只看到这条记录，无法从中得知槽首地址。
++    fn info(&self, index: usize) -> FileInfoBytes {
++        let name = used_name(self.image, index);
++        let at = entry_at(index);
++        // 整条记录以零填充。文件长度在镜像里已经是小端格式，可以原样复制。
++        let mut result = [0; size_of::<abi::oslab_file_info>()];
++        result[..4].copy_from_slice(&(name.len() as u32).to_le_bytes());
++        result[4..8].copy_from_slice(&self.image[at + FILE_LENGTH..at + FILE_NAME]);
++        result[8..8 + name.len()].copy_from_slice(name);
++        result
++    }
++
++    /// 从 `cursor` 指定的槽开始，返回下一次应传的槽号和本次找到的文件信息。
++    /// 跳过空槽，直到表尾都没有文件时返回 `None`。大于项数的游标由系统调用层拒绝。
++    pub fn next_file(&self, cursor: usize) -> Option<(usize, FileInfoBytes)> {
++        // 以零为初始游标。每次返回命中位置加一，连续调用就不会一直读到同一项。
++        let index = (cursor..self.count)
++            .find(|&i| self.image[entry_at(i)] == abi::MINIFS_ENTRY_STATE_USED as u8)?;
++        Some((index + 1, self.info(index)))
++    }
++
++    /// 按 `name` 取得文件信息副本，空文件也有一条完整记录。非法名称返回 `Name`，无此文件返回 `NotFound`。
++    pub fn stat(&self, name: &[u8]) -> Result<FileInfoBytes, Error> {
++        // 先把“查无此名”转换成错误，保证 info 只会接收已用项的槽号。
++        let index = self.find(name)?.ok_or(Error::NotFound)?;
++        Ok(self.info(index))
++    }
++
++    /// 将已校验的 `name` 写入有效槽号 `index` 对应的名称区。只更新名称及名称长度，保留文件内容和槽位置。
++    fn set_name(&mut self, index: usize, name: &[u8]) {
++        let at = entry_at(index);
++        self.image[at + 1] = name.len() as u8;
++        self.image[at + FILE_NAME..at + FILE_NAME + name.len()].copy_from_slice(name);
++        // 短名替换长名时抹掉旧后缀，否则下次挂载会发现名称区有非零填充。
++        self.image[at + FILE_NAME + name.len()..at + SLOT_OFFSET].fill(0);
++    }
++
++    /// 将 `old` 改为 `new`。同一个文件改回原名也成功，成功返回 `Ok(())`。
++    /// 非法名称、原文件不存在或目标名被占用分别返回 `Name`、`NotFound`、`Duplicate`，原项保持不变。
++    pub fn rename(&mut self, old: &[u8], new: &[u8]) -> Result<(), Error> {
++        // 先核对两个名称再判断源文件是否存在，避免把错误的新名称掩盖成“源文件不存在”。
++        let source = self.find(old)?;
++        let target = self.find(new)?;
++        let index = source.ok_or(Error::NotFound)?;
++        // 目标就是源文件时无需改写，只有占用另一个槽的同名文件才算冲突。
++        if target == Some(index) {
++            return Ok(());
++        }
++        if target.is_some() {
++            return Err(Error::Duplicate);
++        }
++        self.set_name(index, new);
++        Ok(())
++    }
++
+     /// 按 `name` 借用镜像内的文件内容，返回切片的有效期受当前借用限制。
+     /// 名称非法返回 `Err(Error::Name)`，查无此项返回 `Ok(None)`，空文件则返回包含空切片的 `Ok(Some(...))`。
+     pub fn lookup(&self, name: &[u8]) -> Result<Option<&[u8]>, Error> {
+@@ -218,4 +283,64 @@
+         let length = le32(self.image, at + FILE_LENGTH);
+         Ok(Some(&self.image[start..start + length]))
+     }
+-}
++
++    /// 按 `name` 查询该文件自己的槽容量，返回可写的最大字节数。名称非法或无此文件分别返回 `Name`、`NotFound`。
++    pub fn capacity(&self, name: &[u8]) -> Result<usize, Error> {
++        // 大文件可能占用比普通槽更大的空间，要读这个项里的容量字段。
++        let index = self.find(name)?.ok_or(Error::NotFound)?;
++        Ok(le32(self.image, entry_at(index) + SLOT_CAPACITY))
++    }
++
++    /// 按 `name` 新建空文件，成功返回 `Ok(())`。非法名称、文件已存在、没有普通空槽分别返回
++    /// `Name`、`Duplicate`、`NoSpace`。失败时不占用文件项。
++    pub fn create(&mut self, name: &[u8]) -> Result<(), Error> {
++        if self.find(name)?.is_some() {
++            return Err(Error::Duplicate);
++        }
++        // 从低槽号向后找，须同时满足空闲和容量相等。空出来的大文件槽也要跳过。
++        let index = (0..self.count)
++            .find(|&index| {
++                let at = entry_at(index);
++                self.image[at] == abi::MINIFS_ENTRY_STATE_FREE as u8
++                    && le32(self.image, at + SLOT_CAPACITY) == self.ordinary_capacity
++            })
++            .ok_or(Error::NoSpace)?;
++        // 空项的长度在挂载或删除时已保证为零，标记占用并写好名称即可。
++        let at = entry_at(index);
++        self.image[at] = abi::MINIFS_ENTRY_STATE_USED as u8;
++        self.set_name(index, name);
++        Ok(())
++    }
++
++    /// 按 `name` 删除一个文件，成功返回 `Ok(())`。名称非法或文件不存在分别返回 `Name`、`NotFound`，镜像不变。
++    pub fn delete(&mut self, name: &[u8]) -> Result<(), Error> {
++        let index = self.find(name)?.ok_or(Error::NotFound)?;
++        let at = entry_at(index);
++        // 只清除状态、名称和长度，保留最后 8 字节的槽布局。数据区未擦除，复用时新文件的初始长度仍为零。
++        self.image[at..at + SLOT_OFFSET].fill(0);
++        Ok(())
++    }
++
++    /// 用 `length` 字节整体覆盖 `name` 对应的文件。调用者先验证全部源页，提供能一次写满目标切片的 `copy`。
++    /// 名称非法、无此文件、长度超出该槽容量时分别返回 `Name`、`NotFound`、`TooLarge`，不会调用 `copy`。
++    /// 复制完毕并更新长度后返回 `Ok(())`。传入 0 可以将文件截为空文件。
++    pub(crate) fn write_validated(
++        &mut self,
++        name: &[u8],
++        length: usize,
++        copy: impl FnOnce(&mut [u8]),
++    ) -> Result<(), Error> {
++        let index = self.find(name)?.ok_or(Error::NotFound)?;
++        let at = entry_at(index);
++        if length > le32(self.image, at + SLOT_CAPACITY) {
++            return Err(Error::TooLarge);
++        }
++        let start = le32(self.image, at + SLOT_OFFSET);
++        // 只借出本次要填满的范围。回调没有报告部分失败的途径，所以验证必须在开始写入前完成。
++        copy(&mut self.image[start..start + length]);
++        // 容量字段本身是 32 位，前面的上限检查保证 length 转成 u32 不丢信息。
++        self.image[at + FILE_LENGTH..at + FILE_NAME]
++            .copy_from_slice(&(length as u32).to_le_bytes());
++        Ok(())
++    }
++}
+--- lab9-mount/src/minifs_user.rs
++++ lab9/src/minifs_user.rs
+@@ -1,7 +1,10 @@
+-//! 由内核挂载和查找。下一步才会接收用户态传来的文件名。
+-
+-use crate::minifs::MiniFs;
++//! 挂载和卸载由 S 态发起。用户程序按名字操作文件，也可以逐项查询当前目录。
++//! 这一层检查用户地址，再把内核里的字节交给 MiniFs。
++
+ use crate::runtime::KernelCell;
++use crate::minifs::{Error as FsError, FileInfoBytes, MiniFs};
++use crate::sv39::Space;
++use crate::user_copy::{self, Direction};
+ use oslab_abi as abi;
+ 
+ /// 用户和内核接口共用的文件名上限，按字节计。合法名称不含终止符。
+@@ -129,3 +132,133 @@
+     })
+     .map_or_else(|e| -e as i32, |_| 0)
+ }
++
++/// 把文件操作的 `error` 映射到 ABI 的正错误号，留到写入用户寄存器时再取负。
++fn fs_error(error: FsError) -> i64 {
++    match error {
++        // 目录项重名与普通槽用完需要调用者采取不同的处理方式，因此分别报告 EEXIST 和 ENOSPC。
++        FsError::Name => abi::EINVAL,
++        FsError::NotFound => abi::ENOENT,
++        FsError::TooLarge => abi::EFBIG,
++        FsError::Duplicate => abi::EEXIST,
++        FsError::NoSpace => abi::ENOSPC,
++        _ => abi::EINVAL,
++    }
++}
++
++/// 从 `space` 中 `pointer` 所指的用户地址复制 `length` 字节，返回内核数组和其中的有效长度。
++/// 空名返回 `EINVAL`，超过 48 字节返回 `ENAMETOOLONG`，地址错误沿用用户复制的错误号。
++/// 这里只检查长度和可读性，名称字符由文件系统检查。
++fn copy_name(
++    space: &Space,
++    pointer: usize,
++    length: u64,
++) -> Result<([u8; NAME_MAX], usize), i64> {
++    if length == 0 {
++        return Err(abi::EINVAL);
++    }
++    if length > NAME_MAX as u64 {
++        return Err(abi::ENAMETOOLONG);
++    }
++    // 先在原始整数宽度下核对上限，再把长度用作固定数组的切片终点。
++    let length = length as usize;
++    let mut name = [0; NAME_MAX];
++    user_copy::copy_in(space, pointer, &mut name[..length]).map_err(user_copy::Error::errno)?;
++    Ok((name, length))
++}
++
++/// 将 `info` 的 56 个字节写入 `space` 中从 `out` 开始的用户缓冲区。
++/// 整段可写才复制并返回 `Ok(())`，地址回绕或页不可写返回正错误号，跨页记录也不会只写一半。
++fn copy_info(space: &Space, out: usize, info: &FileInfoBytes) -> Result<(), i64> {
++    // 这里返回 EOVERFLOW 或 EFAULT，系统调用出口写入 a0 时才分别变成 -75 或 -14。
++    user_copy::copy_out(space, out, info).map_err(user_copy::Error::errno)
++}
++
++/// 按文件系统调用号 `number` 解释 `arguments` 中保存的 a0 到 a3。枚举使用起始槽号和输出地址，
++/// 其余调用先传文件名地址和字节数，后两个参数用于结果地址、读写缓冲区或新名称。
++/// 读成功返回实际字节数，枚举返回下次的槽号或 0，其余成功返回 0。失败返回正错误号，
++/// 包括没有当前任务的 `EFAULT` 和没有挂载镜像的 `ENOENT`。
++pub fn dispatch(number: usize, arguments: [usize; 4]) -> Result<usize, i64> {
++    if crate::task::current_id().is_none() {
++        return Err(abi::EFAULT);
++    }
++    // 先借根再借任务地址空间，在一次不切换任务的操作中完成查表和跨页复制。
++    with_root(|fs| {
++        crate::task::with_current_space(|space| {
++            if number == abi::SYS_FILE_NEXT {
++                let [cursor, out, _, _] = arguments;
++                // 等于项数是合法的末尾游标，只有越过表尾才算错误。
++                if cursor > fs.count {
++                    return Err(abi::EINVAL);
++                }
++                let Some((next, info)) = fs.next_file(cursor) else {
++                    // 到末尾时不需要访问 out，哪怕它是空指针。
++                    return Ok(0);
++                };
++                copy_info(space, out, &info)?;
++                return Ok(next);
++            }
++
++            // 后面用切片长度比较名称，去掉内核暂存数组里与名称无关的尾部填充。
++            let (name, length) = copy_name(space, arguments[0], arguments[1] as u64)?;
++            let name = &name[..length];
++            let pointer = arguments[2];
++            let extent = arguments[3];
++            match number {
++                abi::SYS_FILE_STAT => {
++                    // 先查到文件再写出元数据。文件不存在时不访问用户的输出区。
++                    let info = fs.stat(name).map_err(fs_error)?;
++                    copy_info(space, pointer, &info)?;
++                    Ok(0)
++                }
++                abi::SYS_FILE_RENAME => {
++                    // 旧名非法时就返回，不读取第二段用户内存。
++                    if !crate::minifs::valid_name(name) {
++                        return Err(abi::EINVAL);
++                    }
++                    let (new_name, n) = copy_name(space, pointer, extent as u64)?;
++                    fs.rename(name, &new_name[..n]).map_err(fs_error)?;
++                    Ok(0)
++                }
++                abi::SYS_FILE_CREATE => {
++                    // 新文件从空内容开始，名称之外无需再从用户空间读取数据。
++                    fs.create(name).map_err(fs_error)?;
++                    Ok(0)
++                }
++                abi::SYS_FILE_DELETE => {
++                    // 删除只使文件项重新空闲，镜像中其余文件和槽号都保持原位。
++                    fs.delete(name).map_err(fs_error)?;
++                    Ok(0)
++                }
++                abi::SYS_FILE_READ => {
++                    let contents = fs.lookup(name).map_err(fs_error)?.ok_or(abi::ENOENT)?;
++                    // 整份放不下时，一个字节也不写。
++                    if extent < contents.len() {
++                        return Err(abi::EMSGSIZE);
++                    }
++                    // 只检查并写入文件实际占用的字节。文件为空时不访问用户地址。
++                    user_copy::copy_out(space, pointer, contents)
++                        .map_err(user_copy::Error::errno)?;
++                    Ok(contents.len())
++                }
++                abi::SYS_FILE_WRITE => {
++                    // 写入以 extent 为新长度，受目标槽容量限制。传入 0 就能把文件截为空文件。
++                    if extent > fs.capacity(name).map_err(fs_error)? {
++                        return Err(abi::EFBIG);
++                    }
++                    // 先检查所有源页。文件操作期间不抢占，所以复制到第二页时，原先的映射仍然有效。
++                    user_copy::validate(space, pointer, extent, Direction::ReadFromUser)
++                        .map_err(user_copy::Error::errno)?;
++                    // 回调直接把数据写入槽，避免另分配与文件等大的临时缓冲区。整个回调成功后才改长度。
++                    fs.write_validated(name, extent, |output| {
++                        user_copy::copy_in(space, pointer, output)
++                            .expect("写文件时源页面的映射发生了变化");
++                    })
++                    .map_err(fs_error)?;
++                    Ok(0)
++                }
++                _ => unreachable!(),
++            }
++        })
++    })
++}
+--- lab9-mount/src/syscall.rs
++++ lab9/src/syscall.rs
+@@ -24,6 +24,11 @@
+         abi::SYS_SLEEP => crate::sleep::sleep(frame).map(|_| 0),
+         // 同一类调用共用入口，具体参数所指的用户内存在各服务中按当前地址空间检查。
+         abi::SYS_MQ_CREATE..=abi::SYS_MQ_DESTROY => crate::mq::dispatch(number, a0 as u64, a1),
++        // 基础操作和扩展操作占用两段调用号，只将这两段交给文件系统。
++        abi::SYS_FILE_CREATE..=abi::SYS_FILE_WRITE
++        | abi::SYS_FILE_NEXT..=abi::SYS_FILE_RENAME => {
++            crate::minifs_user::dispatch(number, [a0, a1, a2, frame.x[13]])
++        }
+         _ => Err(abi::ENOSYS),
+     };
+ 

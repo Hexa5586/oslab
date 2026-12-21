@@ -1,0 +1,19 @@
+[package]
+name = "oslab-virtio-gpu"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+
+[dependencies]
+virtio-drivers = { path = "../vendor/virtio-drivers", default-features = false }
+bitflags = "2.11.0"
+zerocopy = { version = "0.8.40", features = ["derive"] }
+
+[workspace]

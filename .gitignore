@@ -1,0 +1,47 @@
+# 文件系统垃圾与编辑器临时文件
+.DS_Store
+**/.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# 构建产物
+/local-artifacts/
+/target/
+**/target/
+/build/
+**/build/
+
+# 运行日志与临时文件
+*.log
+.cache/
+
+# 项目工具/IDE 配置文件
+.codegraph/
+.idea/
+.vscode/
+.cursor/
+.worktrees/
+*.code-workspace
+compile_commands.json
+
+# Python 运行垃圾
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 课程材料：实验输入与评测产物（本地生成，不入库）
+labs/**/inputs/
+labs/**/artifacts/
+
+# 源码文档在各参考工程中生成
+/reference/c-kernel/docs/
+/reference/rust-kernel/docs/
+/reference/.kernel-docs-*/
+
+# 本地 ROM 副本和凭据文件
+/labs/lab12-graphics/rom/pokemon_phatom5.0.gba.xz
+/passwd.txt

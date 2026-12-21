@@ -1,0 +1,71 @@
+--- lab12/src/main.c
++++ complete/src/main.c
+@@ -1,5 +1,5 @@
+ /** @file
+- * @brief 把键盘和显示接好，再从 shell 启动 mGBA。
++ * @brief 从启动代码接过控制权，在同一次开机里跑完各组用例，再启动 shell。
+  */
+ 
+ #include "kernel.h"
+@@ -65,26 +65,41 @@
+     kernel_shutdown();
+ }
+ 
+-/** @brief 接入显卡和键盘，检查图形与按键，最后给交互程序重新准备显示服务。 */
++/** @brief 完整参考从这里接手启动汇编准备好的栈、页表和堆，测试完成后进入交互，直到 shell 退出。 */
+ _Noreturn void oslab_main(void) {
+-    /* 先把设备窗口加入内核页表。寄存器可读以后，驱动才能向设备提交队列。 */
++    /* 测试与交互使用同一个内核。入口顺序决定实际执行什么，评测菜单只决定报告哪些结果。 */
+     trap_install();
+     if (teaching_map_pool() != 0)
+         kernel_fail("请在启动页表上、开中断之前映射页池");
+     if (devices_init() != 0)
+         kernel_fail("设备窗口准备失败");
++    /* 设备寄存器已用静态表映好。到这里还没有占用普通页。 */
++    oslab_judge_lab_1_testcase();
++    oslab_judge_lab_2_testcase();
++    oslab_judge_lab_3_testcase();
+     /* 下面的任务可以因时钟中断暂时离开处理器。 */
+     timer_start();
++    oslab_judge_lab_4_testcase();
++    oslab_judge_lab_5_testcase();
++    oslab_judge_lab_6_testcase();
++    oslab_judge_lab_7_testcase();
++    oslab_judge_lab_8_testcase();
++    oslab_judge_lab_9_testcase();
++    oslab_judge_lab_10_testcase();
++    oslab_judge_lab_11_testcase();
+     /* 单独调用文件扩展组。实验九的基础入口只检查挂载和整文件操作。 */
+     oslab_judge_lab_9_group_extensions_testcase();
++    /*
++     * 键盘队列要占普通页。等页池容量和资源回收都检查过后，再初始化键盘。
++     */
+     if (input_init() != 0)
+         kernel_fail("键盘初始化失败");
++    oslab_printf("[C参考内核] 开始图形选做公开测试。\n");
+     oslab_judge_lab_12_testcase();
+ 
+     /* 图形用例已经关闭显示服务，交互用的 shell 还要再启动一次。 */
+     if (oslab_display_start() != 0)
+         kernel_fail("显示服务初始化失败");
+-    oslab_printf(
+-        "[实验十二] 出现 shell 提示符后可输入 mgba pokemon.gba --frames 50，回到 shell 后输入 exit 关机。\n");
++    oslab_printf("OSLAB_REFERENCE_KERNEL_READY\n");
+     services_run_shell();
+ }
+--- /dev/null
++++ complete/src/teaching.h
+@@ -0,0 +1,5 @@
++/** @file
++ * @brief 把课程教学程序启动接口引入当前内核。
++ */
++/* 课程随包提供的试跑入口，按需包含。 */
++#include <kernel-c.h>
+--- /dev/null
++++ complete/src/teaching_pages.h
+@@ -0,0 +1,5 @@
++/** @file
++ * @brief 把实验四的物理页读回示例引入当前内核。
++ */
++/* 课程随包提供的试跑入口，按需包含。 */
++#include <pages-c.h>
