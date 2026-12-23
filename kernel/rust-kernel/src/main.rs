@@ -86,13 +86,199 @@ fn read_one_line() {
     }
 }
 
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+unsafe extern "C" {
+    fn oslab_linking_external_add(x: u64) -> u64;
+    fn oslab_linking_external_callback(
+        x: u64,
+        f: extern "C" fn(u64) -> u64,
+    ) -> u64;
+}
+
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn triple(x: u64) -> u64 {
+    CALLS.fetch_add(1, Relaxed);
+    x * 3
+}
+
+fn try_input(x: u64) {
+    CALLS.store(0, Relaxed);
+    let direct = unsafe { oslab_linking_external_add(x) };
+    let back = unsafe { oslab_linking_external_callback(x, triple) };
+    let n = CALLS.load(Relaxed);
+    let _ = console::oslab_println!(
+        "x={} direct={} callback={} calls={}",
+        x,
+        direct,
+        back,
+        n
+    );
+}
+
+fn try_heap() {
+    use core::alloc::Layout;
+
+    let layout = Layout::from_size_align(32, 16).unwrap();
+    let Ok(p) = heap::fallible_allocate(layout) else {
+        let _ = console::oslab_println!("alloc failed");
+        return;
+    };
+
+    let low = p.as_ptr() as usize & 15;
+
+    let last = unsafe {
+        let end = p.as_ptr().add(31);
+        end.write(90);
+        let byte = end.read();
+
+        heap::deallocate(p, layout);
+        byte
+    };
+
+    let _ = console::oslab_println!("low={} last={}", low, last);
+}
+
+unsafe extern "C" {
+    static mut __ramdisk_start: u8;
+    static __ramdisk_used_end: u8;
+}
+
+fn read_version() {
+    let start = &raw const __ramdisk_start as usize;
+    let end = &raw const __ramdisk_used_end as usize;
+
+    if end >= start && end - start > 8 {
+        let byte = unsafe { ((start + 8) as *const u8).read() };
+        let _ = console::oslab_println!("version byte={}", byte);
+    }
+}
+
+fn try_course_input() {
+    use core::alloc::Layout;
+    use core::ffi::CStr;
+
+    let count = unsafe { lab_api::oslab_course_input_count() };
+    if count == 0 {
+        let _ = console::oslab_println!("no course input");
+        return;
+    }
+
+    let mut chosen: Option<(usize, *const core::ffi::c_char, usize)> = None;
+    for i in 0..count {
+        let size = unsafe { lab_api::oslab_course_input_size(i) };
+        if size > 0 {
+            let name = unsafe { lab_api::oslab_course_input_name(i) };
+            if !name.is_null() {
+                chosen = Some((i, name, size));
+                break;
+            }
+        }
+    }
+
+    let Some((_index, name, n)) = chosen else {
+        let _ = console::oslab_println!("no valid course input");
+        return;
+    };
+
+    let name_str = unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("?");
+    let Ok(layout) = Layout::from_size_align(n, 16) else {
+        let _ = console::oslab_println!("bad layout");
+        return;
+    };
+
+    let Ok(p) = heap::fallible_allocate(layout) else {
+        let _ = console::oslab_println!("alloc failed");
+        return;
+    };
+
+    unsafe {
+        core::slice::from_raw_parts_mut(p.as_ptr(), n).fill(0x5a);
+    }
+
+    let short = unsafe {
+        lab_api::oslab_course_input_copy(name, p.as_ptr().cast(), n - 1)
+    };
+
+    let unchanged = unsafe {
+        (0..n).all(|i| *p.as_ptr().add(i) == 0x5a)
+    };
+
+    let full = unsafe {
+        lab_api::oslab_course_input_copy(name, p.as_ptr().cast(), n)
+    };
+
+    let _ = console::oslab_println!("file={} size={}", name_str, n);
+    let _ = console::oslab_println!(
+        "cap={} ret={} unchanged={}",
+        n - 1,
+        short,
+        u8::from(unchanged)
+    );
+    let _ = console::oslab_println!("cap={} ret={}", n, full);
+
+    unsafe {
+        heap::deallocate(p, layout);
+    }
+}
+
 /// 汇编启动时已启用 Sv39，准备好内核栈和内核堆。
 /// 函数签名中的 `!` 表示它不会返回给启动代码。
 #[unsafe(no_mangle)]
 pub extern "C" fn oslab_main() -> ! {
-    // 先确认三个串口函数都已经实现，再调用外部测试。
-    unsafe { lab_api::oslab_judge_lab_1_testcase() };
-    let _ = console::write_line(format_args!("UART done"));
+
+    try_input(7);
+    try_input(9);
+
+    let v = sbi::oslab_sbi_base_get_spec_version();
+    let t = sbi::oslab_sbi_base_probe_extension(sbi::SBI_EID_TIME);
+    let s = sbi::oslab_sbi_base_probe_extension(sbi::SBI_EID_SRST);
+
+    if v.error == 0 {
+        let _ = console::oslab_println!("SBI={:#x}", v.value);
+    }
+
+    if t.error == 0 && s.error == 0 {
+        let _ = console::oslab_println!(
+            "TIME={} SRST={}",
+            u8::from(t.value != 0),
+            u8::from(s.value != 0)
+        );
+    }
+
+    let now: u64;
+    unsafe {
+        core::arch::asm!("rdtime {}", out(reg) now);
+    }
+
+    if t.error == 0 && t.value != 0 && now < u64::MAX - 50_000 {
+        let set = sbi::oslab_sbi_time_set_timer(now + 50_000);
+        let off = sbi::oslab_sbi_time_set_timer(u64::MAX);
+
+        let _ = console::oslab_println!(
+            "set={} cancel={}",
+            set.error,
+            off.error
+        );
+    }
+
+    try_heap();
+    try_heap();
+
+    let _ = console::oslab_println!(
+        "RAM=[{:#x},{:#x}) UART={:#x} Hz={}",
+        platform::RAM_BASE,
+        platform::RAM_END,
+        platform::UART0_BASE,
+        platform::TIMEBASE_FREQUENCY_HZ
+    );
+
+    read_version();
+
+    try_course_input();
+
+    unsafe { lab_api::oslab_judge_lab_2_testcase() };
 
     console::flush(); // 等最后一个字节发完。
     let stop = sbi::oslab_sbi_system_reset(0, 0);
