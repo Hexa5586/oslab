@@ -19,6 +19,8 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     runtime::oslab_kernel_panic()
 }
 
+// 实验一
+
 const UART: usize = platform::UART0_BASE as usize;
 
 unsafe fn uart_read(offset: usize) -> u8 {
@@ -37,11 +39,9 @@ pub extern "C" fn oslab_uart_put(byte: u8) {
 #[unsafe(no_mangle)]
 pub extern "C" fn oslab_uart_try_get() -> i32 {
     unsafe {
-        // LSR 第 0 位 DR 为 1 表示接收缓冲里有数据。
         if uart_read(5) & 0x01 == 0 {
             return -1;
         }
-        // 读偏移 0 会取走排在最前面的那个字节。
         i32::from(core::ptr::read_volatile(UART as *const u8))
     }
 }
@@ -50,15 +50,13 @@ pub extern "C" fn oslab_uart_try_get() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn oslab_uart_flush() {
     unsafe {
-        // LSR 第 6 位 TEMT 为 1 表示发送器和移位寄存器都空了。
         while uart_read(5) & 0x40 == 0 { }
     }
 }
 
-/// 用行读取器收一整行，等回车后输出字节数和正文。
+/// 用行读取器收一整行并回显
 fn read_one_line() {
     let mut buf = [0u8; 64];
-    // reader 借用这块缓冲区，整个循环都用同一个 reader。
     let Ok(mut reader) = console::LineReader::new(&mut buf) else {
         return;
     };
@@ -67,9 +65,8 @@ fn read_one_line() {
 
     loop {
         match reader.poll() {
-            console::LineResult::Pending => continue, // 保留半行。
+            console::LineResult::Pending => continue,
             console::LineResult::Ready => {
-                // 这里拿到的是切片，只包含已经读到的字节。
                 let line = reader.line();
                 let _ = console::write_fmt(format_args!("收到 {} 字节：", line.len()));
                 for &byte in line {
@@ -85,6 +82,8 @@ fn read_one_line() {
         return;
     }
 }
+
+// 实验二
 
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -223,67 +222,177 @@ fn try_course_input() {
     }
 }
 
-/// 汇编启动时已启用 Sv39，准备好内核栈和内核堆。
-/// 函数签名中的 `!` 表示它不会返回给启动代码。
-#[unsafe(no_mangle)]
-pub extern "C" fn oslab_main() -> ! {
+// 实验三
 
-    try_input(7);
-    try_input(9);
+#[repr(C, align(16))]
+struct Frame {
+    x: [usize; 32],
+    sstatus: usize,
+    sepc: usize,
+    scause: usize,
+    stval: usize,
+    kernel_sp: usize,
+}
 
-    let v = sbi::oslab_sbi_base_get_spec_version();
-    let t = sbi::oslab_sbi_base_probe_extension(sbi::SBI_EID_TIME);
-    let s = sbi::oslab_sbi_base_probe_extension(sbi::SBI_EID_SRST);
+const _: () = assert!(core::mem::size_of::<Frame>() == 304);
+core::arch::global_asm!(include_str!("trap.S"));
+unsafe extern "C" {
+    fn trap_entry();
+}
 
-    if v.error == 0 {
-        let _ = console::oslab_println!("SBI={:#x}", v.value);
-    }
+static TICKS: AtomicUsize = AtomicUsize::new(0);
 
-    if t.error == 0 && s.error == 0 {
-        let _ = console::oslab_println!(
-            "TIME={} SRST={}",
-            u8::from(t.value != 0),
-            u8::from(s.value != 0)
-        );
-    }
-
+fn read_time() -> u64 {
     let now: u64;
     unsafe {
         core::arch::asm!("rdtime {}", out(reg) now);
     }
+    now
+}
 
-    if t.error == 0 && t.value != 0 && now < u64::MAX - 50_000 {
-        let set = sbi::oslab_sbi_time_set_timer(now + 50_000);
-        let off = sbi::oslab_sbi_time_set_timer(u64::MAX);
+fn trap_stop(f: &Frame) -> ! {
+    let _ = console::oslab_println!(
+        "trap stop: scause={:#x} sepc={:#x} sstatus={:#x} stval={:#x}",
+        f.scause,
+        f.sepc,
+        f.sstatus,
+        f.stval
+    );
+    console::flush();
+    let _ = sbi::oslab_sbi_system_reset(0, 0);
+    runtime::oslab_unimplemented()
+}
 
-        let _ = console::oslab_println!(
-            "set={} cancel={}",
-            set.error,
-            off.error
+#[unsafe(no_mangle)]
+extern "C" fn dispatch(f: &mut Frame) {
+    // 第一次只接受来自 S 态的时钟中断。
+    if f.sstatus & (1 << 8) == 0 || f.scause != 0x8000_0000_0000_0005 {
+        trap_stop(f);
+    }
+
+    let ticks = TICKS.fetch_add(1, Relaxed) + 1;
+    let deadline = if ticks < 3 {
+        read_time().wrapping_add(10_000)
+    } else {
+        u64::MAX
+    };
+
+    let ret = sbi::oslab_sbi_time_set_timer(deadline);
+    if ret.error != 0 {
+        trap_stop(f);
+    }
+    // 保留 f 中的 sepc 和所有整数寄存器，返回到被打断的循环。
+}
+
+fn run_s_timer_exercise() {
+    let (status, enables): (usize, usize);
+    unsafe {
+        // 先保存原状态并关闭 SIE，再安装入口。
+        core::arch::asm!(
+            "csrrci {}, sstatus, 2",
+            "csrr {}, sie",
+            out(reg) status,
+            out(reg) enables
+        );
+        core::arch::asm!(
+            "csrw stvec, {}",
+            in(reg) trap_entry as *const () as usize
         );
     }
 
-    try_heap();
-    try_heap();
+    let _ = console::oslab_println!("before: ticks={}", TICKS.load(Relaxed));
 
-    let _ = console::oslab_println!(
-        "RAM=[{:#x},{:#x}) UART={:#x} Hz={}",
-        platform::RAM_BASE,
-        platform::RAM_END,
-        platform::UART0_BASE,
-        platform::TIMEBASE_FREQUENCY_HZ
-    );
+    let start = read_time();
+    let set = sbi::oslab_sbi_time_set_timer(start.wrapping_add(10_000));
+    if set.error == 0 {
+        unsafe {
+            // 先开 sie.STIE，最后才开 sstatus.SIE。
+            core::arch::asm!(
+                "csrw sie, {}",
+                "csrsi sstatus, 2",
+                in(reg) 32usize
+            );
+        }
 
-    read_version();
+        while TICKS.load(Relaxed) < 3 && read_time().wrapping_sub(start) < 10_000_000 {
+            core::hint::spin_loop();
+        }
+    } else {
+        let _ = console::oslab_println!("set.error={}", set.error);
+    }
 
-    try_course_input();
+    // 离开循环后先关中断，再撤销期限。
+    unsafe {
+        core::arch::asm!("csrci sstatus, 2");
+    }
+    let cancel = sbi::oslab_sbi_time_set_timer(u64::MAX);
+    if cancel.error == 0 {
+        unsafe {
+            core::arch::asm!("csrw sie, {}", in(reg) enables);
+            if status & 2 != 0 {
+                core::arch::asm!("csrsi sstatus, 2");
+            }
+        }
+        let _ = console::oslab_println!("after: ticks={}", TICKS.load(Relaxed));
+    } else {
+        let _ = console::oslab_println!("cancel.error={}", cancel.error);
+    }
+}
 
-    unsafe { lab_api::oslab_judge_lab_2_testcase() };
+/// 汇编启动时已启用 Sv39，准备好内核栈和内核堆。
+/// 函数签名中的 `!` 表示它不会返回给启动代码。
+#[unsafe(no_mangle)]
+pub extern "C" fn oslab_main() -> ! {
+    // 实验二 Testcase
 
-    console::flush(); // 等最后一个字节发完。
+    // try_input(7);
+    // try_input(9);
+
+    // let v = sbi::oslab_sbi_base_get_spec_version();
+    // let t = sbi::oslab_sbi_base_probe_extension(sbi::SBI_EID_TIME);
+    // let s = sbi::oslab_sbi_base_probe_extension(sbi::SBI_EID_SRST);
+
+    // if v.error == 0 {
+    //     let _ = console::oslab_println!("SBI={:#x}", v.value);
+    // }
+
+    // if t.error == 0 && s.error == 0 {
+    //     let _ = console::oslab_println!(
+    //         "TIME={} SRST={}",
+    //         u8::from(t.value != 0),
+    //         u8::from(s.value != 0)
+    //     );
+    // }
+
+    // let now = read_time();
+
+    // if t.error == 0 && t.value != 0 && now < u64::MAX - 50_000 {
+    //     let set = sbi::oslab_sbi_time_set_timer(now + 50_000);
+    //     let off = sbi::oslab_sbi_time_set_timer(u64::MAX);
+
+    //     let _ = console::oslab_println!("set={} cancel={}", set.error, off.error);
+    // }
+
+    // try_heap();
+    // try_heap();
+
+    // let _ = console::oslab_println!(
+    //     "RAM=[{:#x},{:#x}) UART={:#x} Hz={}",
+    //     platform::RAM_BASE,
+    //     platform::RAM_END,
+    //     platform::UART0_BASE,
+    //     platform::TIMEBASE_FREQUENCY_HZ
+    // );
+
+    // read_version();
+    // try_course_input();
+
+    // unsafe { lab_api::oslab_judge_lab_2_testcase() };
+    
+    run_s_timer_exercise();
+
+    console::flush();
     let stop = sbi::oslab_sbi_system_reset(0, 0);
-    // 只有关机失败才会运行到这里。
     let _ = console::write_line(format_args!("shutdown error={}", stop.error));
-
     runtime::oslab_unimplemented()
 }
