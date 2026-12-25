@@ -85,7 +85,11 @@ fn read_one_line() {
 
 // 实验二
 
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool,
+    AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 unsafe extern "C" {
     fn oslab_linking_external_add(x: u64) -> u64;
@@ -238,9 +242,43 @@ const _: () = assert!(core::mem::size_of::<Frame>() == 304);
 core::arch::global_asm!(include_str!("trap.S"));
 unsafe extern "C" {
     fn trap_entry();
+    fn enter_user(
+        satp: usize,
+        entry: usize,
+        sp: usize,
+        kernel_sp: usize,
+        context: *mut Saved,
+    ) -> i64;
+    fn resume();
 }
 
 static TICKS: AtomicUsize = AtomicUsize::new(0);
+
+/// 内核调用者的保存区：32 个寄存器、进入前的 sstatus 和 satp。
+#[repr(C)]
+struct Saved {
+    x: [usize; 32],
+    sstatus: usize,
+    satp: usize,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Saved>() == 272);
+    assert!(core::mem::offset_of!(Saved, sstatus) == 256);
+    assert!(core::mem::offset_of!(Saved, satp) == 264);
+};
+
+/// 用户态陷入时使用的 16 KiB 独立内核陷阱栈。
+#[repr(C, align(16))]
+struct TrapStack([u8; 16384]);
+
+static mut TRAP_STACK: TrapStack = TrapStack([0; 16384]);
+static mut SAVED: Saved = Saved {
+    x: [0; 32],
+    sstatus: 0,
+    satp: 0,
+};
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn read_time() -> u64 {
     let now: u64;
@@ -263,25 +301,92 @@ fn trap_stop(f: &Frame) -> ! {
     runtime::oslab_unimplemented()
 }
 
+/// 把用户陷阱帧改写成返回内核调用者的现场。
+fn finish(f: &mut Frame, result: i64) {
+    let saved = unsafe { &*(&raw const SAVED) };
+
+    // 切回调用 execute 前的页表根，根不同才刷新翻译。
+    let current_satp: usize;
+    unsafe {
+        core::arch::asm!("csrr {}, satp", out(reg) current_satp);
+        if current_satp != saved.satp {
+            core::arch::asm!("csrw satp, {}", "sfence.vma", in(reg) saved.satp);
+        }
+    }
+
+    f.x = saved.x;
+    f.x[10] = result as usize; // a0 带回退出值或负错误码。
+
+    // 清 SIE、SPIE、SPP 后置 SPP，保留原 SIE 到 SPIE。
+    f.sstatus = (saved.sstatus & !(0x2 | 0x20 | 0x100))
+        | 0x100
+        | ((saved.sstatus & 0x2) << 4);
+    f.sepc = resume as *const () as usize;
+    f.kernel_sp = 0;
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn dispatch(f: &mut Frame) {
-    // 第一次只接受来自 S 态的时钟中断。
-    if f.sstatus & (1 << 8) == 0 || f.scause != 0x8000_0000_0000_0005 {
+    const SCAUSE_TIMER: usize = (1usize << 63) | 5;
+
+    // 来自 S 态：保留三次时钟中断练习的处理逻辑。
+    if f.sstatus & (1 << 8) != 0 {
+        if f.scause != SCAUSE_TIMER {
+            trap_stop(f);
+        }
+
+        let ticks = TICKS.fetch_add(1, Relaxed) + 1;
+        let deadline = if ticks < 3 {
+            read_time().wrapping_add(10_000)
+        } else {
+            u64::MAX
+        };
+
+        let ret = sbi::oslab_sbi_time_set_timer(deadline);
+        if ret.error != 0 {
+            trap_stop(f);
+        }
+        return;
+    }
+
+    // 来自 U 态：必须是 oslab_space_execute 正在运行用户程序。
+    if !ACTIVE.load(Relaxed) {
         trap_stop(f);
     }
 
-    let ticks = TICKS.fetch_add(1, Relaxed) + 1;
-    let deadline = if ticks < 3 {
-        read_time().wrapping_add(10_000)
-    } else {
-        u64::MAX
-    };
+    match f.scause {
+        // U 态 ecall 且调用号为 93：exit。
+        8 if f.x[17] == 93 => {
+            let code = f.x[10];
+            let result = if code <= i32::MAX as usize {
+                code as i64
+            } else {
+                -22
+            };
+            finish(f, result);
+        }
 
-    let ret = sbi::oslab_sbi_time_set_timer(deadline);
-    if ret.error != 0 {
-        trap_stop(f);
+        // 其他 ecall：返回 -38，跳过 4 字节 ecall 后继续用户程序。
+        8 => {
+            f.x[10] = (-38i64) as usize;
+            f.sepc = f.sepc.wrapping_add(4);
+        }
+
+        // 用户态时钟中断：取消本次期限，保持 sepc 和寄存器不变。
+        SCAUSE_TIMER => {
+            let ret = sbi::oslab_sbi_time_set_timer(u64::MAX);
+            if ret.error != 0 {
+                trap_stop(f);
+            }
+        }
+
+        // 用户态同步异常：以 -14 结束本次执行。
+        cause if cause & (1usize << 63) == 0 => {
+            finish(f, -14);
+        }
+
+        _ => trap_stop(f),
     }
-    // 保留 f 中的 sepc 和所有整数寄存器，返回到被打断的循环。
 }
 
 fn run_s_timer_exercise() {
@@ -1612,6 +1717,73 @@ pub extern "C" fn oslab_space_copy_out(
     length as i64
 }
 
+// 实验三（续）
+// 接通 oslab_space_execute 接口
+
+#[unsafe(no_mangle)]
+pub extern "C" fn oslab_space_execute(
+    space: *mut core::ffi::c_void,
+    entry: u64,
+    sp: u64,
+    out: *mut lab_api::OslabUserResult,
+) -> i32 {
+    // 校验地址空间句柄。
+    if space.is_null() || (space as usize) & 7 != 0 {
+        return -22;
+    }
+
+    let handle = space as *const AddressSpace;
+    let magic = unsafe { (*handle).magic };
+    let root_pa = unsafe { (*handle).root_pa };
+
+    if magic != SPACE_MAGIC
+        || root_pa & 4095 != 0
+        || root_pa < POOL_START
+        || root_pa >= POOL_END
+    {
+        return -22;
+    }
+    if kernel_ptr(root_pa).is_null() {
+        return -22;
+    }
+
+    // 校验结果区、入口和用户栈顶。
+    if out.is_null() || (out as usize) & 7 != 0 {
+        return -22;
+    }
+    if entry < 0x10000 || entry >= 0x3fffff_0000 || entry & 1 != 0 {
+        return -22;
+    }
+    if sp < 0x10000 || sp > 0x3fffff_0000 || sp & 15 != 0 {
+        return -22;
+    }
+
+    // 防止嵌套执行。
+    if ACTIVE.swap(true, Acquire) {
+        return -16;
+    }
+
+    // MODE=8 选择 Sv39，低 44 位为根表物理页号。
+    let satp = (8usize << 60) | ((root_pa >> 12) as usize);
+
+    // 陷阱栈顶取数组末端。
+    let top = (&raw mut TRAP_STACK) as usize + core::mem::size_of::<TrapStack>();
+
+    let status = unsafe {
+        enter_user(satp, entry as usize, sp as usize, top, &raw mut SAVED)
+    };
+
+    unsafe {
+        out.write(lab_api::OslabUserResult {
+            status,
+            reason: if status >= 0 { 1 } else { 2 },
+        });
+    }
+
+    ACTIVE.store(false, Release);
+    0
+}
+
 fn lab4_compare_spaces() -> i32 {
     let mut a: *mut core::ffi::c_void = core::ptr::null_mut();
     let mut b: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -1881,8 +2053,16 @@ pub extern "C" fn oslab_main() -> ! {
 
     // unsafe { lab_api::oslab_judge_lab_2_testcase() };
     
-    //实验三
-    //run_s_timer_exercise();
+    // 实验三
+    // run_s_timer_exercise();
+    // 安装正式陷阱入口，内核态运行时 sscratch 保持为 0。
+    unsafe {
+        core::arch::asm!(
+            "csrw stvec, {}",
+            in(reg) trap_entry as *const () as usize
+        );
+        core::arch::asm!("csrw sscratch, zero");
+    }
 
     let rc = unsafe { pages::map_pool() };
     if rc == 0 {
@@ -1891,6 +2071,7 @@ pub extern "C" fn oslab_main() -> ! {
             lab_api::oslab_judge_lab_3_testcase();
             lab_api::oslab_judge_lab_4_group_sv39_testcase();
         }
+
         //let _ = lab4_compare_spaces();
         /*let first = kernel_ptr(0x8602_3000) as usize;
         let last = kernel_ptr(0x8fff_f000) as usize;
