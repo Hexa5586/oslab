@@ -13,6 +13,13 @@ pub mod platform;
 #[path = "../lib/lab_api.rs"]
 pub mod lab_api;
 
+extern crate alloc;
+mod elf_validate;
+mod elf_loader;
+mod task;
+mod kernel_api;
+mod teaching;
+
 // 目前还没有串口驱动。实验一之后，可以在等待前打印 _info 帮助排错。
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
@@ -248,6 +255,7 @@ unsafe extern "C" {
         sp: usize,
         kernel_sp: usize,
         context: *mut Saved,
+        argv: usize,
     ) -> i64;
     fn resume();
 }
@@ -357,7 +365,13 @@ extern "C" fn dispatch(f: &mut Frame) {
     match f.scause {
         // U 态 ecall 且调用号为 93：exit。
         8 if f.x[17] == 93 => {
-            let code = f.x[10];
+            // ELF 任务通过 join 只交付退出值低 8 位。
+            // 实验三短程序仍保留完整退出值。
+            let code = if crate::task::current_id().is_some() {
+                f.x[10] & 0xff
+            } else {
+                f.x[10]
+            };
             let result = if code <= i32::MAX as usize {
                 code as i64
             } else {
@@ -366,9 +380,21 @@ extern "C" fn dispatch(f: &mut Frame) {
             finish(f, result);
         }
 
-        // 其他 ecall：返回 -38，跳过 4 字节 ecall 后继续用户程序。
+        // 其他 ecall：ELF 任务支持 write(64)，其余返回 -38。
         8 => {
-            f.x[10] = (-38i64) as usize;
+            let result = match (crate::task::current_id(), f.x[17]) {
+                (Some(_), crate::abi::SYS_WRITE) => {
+                    crate::task::write(f.x[10], f.x[11], f.x[12])
+                        .map(|n| n as i64)
+                }
+                _ => Err(crate::abi::ENOSYS),
+            };
+
+            f.x[10] = match result {
+                Ok(n) => n as usize,
+                Err(errno) => (-(errno as isize)) as usize,
+            };
+            // ecall 占 4 字节，返回用户态后执行下一条指令。
             f.sepc = f.sepc.wrapping_add(4);
         }
 
@@ -542,10 +568,35 @@ pub extern "C" fn oslab_page_free(physical: u64) -> i32 {
 const SPACE_MAGIC: u64 = 0x5350_4143_4531;
 const KERNEL_VA_OFFSET: u64 = 0xffff_ffbf_8000_0000;
 
+// 经过实验五编辑
+
 #[repr(C)]
 struct AddressSpace {
     magic: u64,
     root_pa: u64,
+    task_owned: bool,
+}
+
+// 任务地址空间的标记和释放
+
+fn mark_task_space(space: *mut core::ffi::c_void) {
+    if space.is_null() {
+        return;
+    }
+    unsafe {
+        (*(space as *mut AddressSpace)).task_owned = true;
+    }
+}
+
+fn release_task_space(space: *mut core::ffi::c_void) -> i32 {
+    if space.is_null() {
+        return -22;
+    }
+    // 任务已结束，允许 destroy 正常回收这张空间。
+    unsafe {
+        (*(space as *mut AddressSpace)).task_owned = false;
+    }
+    oslab_space_destroy(space)
 }
 
 unsafe extern "C" {
@@ -762,6 +813,7 @@ pub extern "C" fn oslab_space_create(
     unsafe {
         (*handle).magic = SPACE_MAGIC;
         (*handle).root_pa = root_pa;
+        (*handle).task_owned = false;
         space.write(handle.cast());
     }
 
@@ -819,9 +871,13 @@ pub extern "C" fn oslab_space_activate(
     0
 }
 
-fn destroy_tables(root: *mut u64, space_id: u32) {
-    for i in 0..256 {
-        let entry = unsafe { root.add(i).read_volatile() };
+fn destroy_tables(table: *mut u64, space_id: u32, is_root: bool) {
+    // 根表只清理低 256 项，避免影响 256..260 共享内核映射；
+    // 下级页表必须扫描全部 512 项，用户栈位于 L1 的第 511 项。
+    let limit = if is_root { 256 } else { 512 };
+
+    for i in 0..limit {
+        let entry = unsafe { table.add(i).read_volatile() };
         if entry == 0 {
             continue;
         }
@@ -832,11 +888,11 @@ fn destroy_tables(root: *mut u64, space_id: u32) {
             let child = kernel_ptr(child_pa) as *mut u64;
 
             unsafe {
-                root.add(i).write_volatile(0);
+                table.add(i).write_volatile(0);
             }
 
             if !child.is_null() {
-                destroy_tables(child, space_id);
+                destroy_tables(child, space_id, false);
             }
             let _ = free_table_page(child_pa);
         } else {
@@ -844,18 +900,16 @@ fn destroy_tables(root: *mut u64, space_id: u32) {
             let pa = pte_pa(entry);
 
             unsafe {
-                root.add(i).write_volatile(0);
+                table.add(i).write_volatile(0);
             }
 
             if let Some(index) = pool_index(pa) {
-                // 只回收归属该地址空间的普通数据页
                 let _ = PAGE_POOL.with(|pool| {
                     if pool.owner[index] == space_id {
                         pool.owner[index] = 0;
                     }
                 });
             }
-            // UART、RTC 等设备页不在页池中，不能用 free 归还
         }
     }
 }
@@ -880,6 +934,11 @@ pub extern "C" fn oslab_space_destroy(
         return -22;
     }
 
+    // 任务持有的空间只能由 task_join 在切回内核页表后回收。
+    if unsafe { (*handle).task_owned } {
+        return -1;
+    }
+
     // 当前正在使用的空间不能销毁
     let current_satp: u64;
     unsafe {
@@ -901,7 +960,7 @@ pub extern "C" fn oslab_space_destroy(
     }
 
     let space_id = (root_pa >> 12) as u32;
-    destroy_tables(root, space_id);
+    destroy_tables(root, space_id, true);
 
     let _ = free_table_page(root_pa);
 
@@ -1769,8 +1828,22 @@ pub extern "C" fn oslab_space_execute(
     // 陷阱栈顶取数组末端。
     let top = (&raw mut TRAP_STACK) as usize + core::mem::size_of::<TrapStack>();
 
+    // 短程序练习不接收 argv；ELF 任务的 a1 指向栈上的 argv[0]。
+    let argv = if crate::task::current_id().is_some() {
+        sp as usize + 8
+    } else {
+        0
+    };
+
     let status = unsafe {
-        enter_user(satp, entry as usize, sp as usize, top, &raw mut SAVED)
+        enter_user(
+            satp,
+            entry as usize,
+            sp as usize,
+            top,
+            &raw mut SAVED,
+            argv,
+        )
     };
 
     unsafe {
@@ -2064,6 +2137,8 @@ pub extern "C" fn oslab_main() -> ! {
         core::arch::asm!("csrw sscratch, zero");
     }
 
+    // 实验四
+    /*
     let rc = unsafe { pages::map_pool() };
     if rc == 0 {
         unsafe {
@@ -2072,8 +2147,8 @@ pub extern "C" fn oslab_main() -> ! {
             lab_api::oslab_judge_lab_4_group_sv39_testcase();
         }
 
-        //let _ = lab4_compare_spaces();
-        /*let first = kernel_ptr(0x8602_3000) as usize;
+        let _ = lab4_compare_spaces();
+        let first = kernel_ptr(0x8602_3000) as usize;
         let last = kernel_ptr(0x8fff_f000) as usize;
         let after_null = kernel_ptr(0x9000_0000).is_null();
 
@@ -2126,8 +2201,26 @@ pub extern "C" fn oslab_main() -> ! {
 
         unsafe {
             lab_api::oslab_judge_lab_4_case_vm_bad_pointer_testcase();
-        }*/
+        }
     }
+    */
+
+    // 实验五：先试跑 hello，再运行不带文件名的 cat。
+    let rc = unsafe { pages::map_pool() };
+    if rc == 0 {
+        let result = unsafe {
+            teaching::run("hello")
+                .and_then(|_| teaching::run("cat"))
+        };
+        if let Err(err) = result {
+            let _ = console::oslab_println!("run: {}", err);
+        }
+
+        unsafe {
+            lab_api::oslab_judge_lab_5_testcase();
+        }
+    }
+
     console::flush();
     let stop = sbi::oslab_sbi_system_reset(0, 0);
     let _ = console::write_line(format_args!("shutdown error={}", stop.error));

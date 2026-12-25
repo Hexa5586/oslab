@@ -45,3 +45,6 @@ labs/**/artifacts/
 # 本地 ROM 副本和凭据文件
 /labs/lab12-graphics/rom/pokemon_phatom5.0.gba.xz
 /passwd.txt
+
+# 本地协作约定
+/AGENTS.md

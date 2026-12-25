@@ -1,0 +1,122 @@
+//! 将任务层的内部结果转换为 S 态调用接口。
+
+use crate::abi;
+use crate::elf_loader;
+use crate::task;
+use core::ffi::c_void;
+
+fn task_error(error: task::Error) -> i32 {
+    match error {
+        task::Error::Full => -abi::EAGAIN as i32,
+        task::Error::NotJoinable => -abi::ENOENT as i32,
+        task::Error::IdExhausted => -abi::EOVERFLOW as i32,
+        task::Error::AlreadyRunning | task::Error::NoRunnable => {
+            -abi::EBUSY as i32
+        }
+    }
+}
+
+fn load_error(error: i32) -> i32 {
+    error
+}
+
+fn create(file: &[u8]) -> Result<u64, i32> {
+    task::available_id().map_err(task_error)?;
+    let program = elf_loader::load(file).map_err(load_error)?;
+    task::create_joinable(program).map_err(task_error)
+}
+
+/// 创建无参数用户任务。失败时把任务号输出清零。
+///
+/// # Safety
+/// 非空 `elf` 指向调用期间有效、连续可读的文件字节；非空 `out_task`
+/// 指向对齐且可写的 `u64`。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oslab_task_create(
+    elf: *const u8,
+    bytes: u64,
+    out_task: *mut u64,
+) -> i32 {
+    if out_task.is_null() || (out_task as usize) & 7 != 0 {
+        return -abi::EINVAL as i32;
+    }
+
+    // 后续任何失败都不应让调用者误用旧任务号。
+    unsafe {
+        out_task.write(0);
+    }
+
+    if elf.is_null() || bytes > isize::MAX as u64 {
+        return -abi::EINVAL as i32;
+    }
+
+    let file = unsafe {
+        core::slice::from_raw_parts(elf, bytes as usize)
+    };
+
+    match create(file) {
+        Ok(id) => {
+            unsafe {
+                out_task.write(id);
+            }
+            0
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// 借出任务当前使用的地址空间。失败时保留输出原值。
+///
+/// # Safety
+/// 非空 `out_space` 指向对齐且可写的指针存储。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oslab_task_address_space(
+    task_id: u64,
+    out_space: *mut *mut c_void,
+) -> i32 {
+    if out_space.is_null() || (out_space as usize) & 7 != 0 {
+        return -abi::EINVAL as i32;
+    }
+
+    let Some(space) = task::address_space(task_id) else {
+        return -abi::ENOENT as i32;
+    };
+
+    unsafe {
+        out_space.write(space);
+    }
+
+    0
+}
+
+/// 同步运行当前任务到结束。成功返回 0，调度状态冲突返回 -16。
+#[unsafe(no_mangle)]
+pub extern "C" fn oslab_task_run() -> i32 {
+    task::run().map_or_else(task_error, |_| 0)
+}
+
+/// 等待并回收任务，成功时写入退出状态和原因；失败时保留输出原值。
+///
+/// # Safety
+/// 非空 `status` 和 `reason` 指向对齐、可写且互不重叠的四个字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oslab_task_join(
+    task_id: u64,
+    status: *mut i32,
+    reason: *mut u32,
+) -> i32 {
+    if status.is_null() || reason.is_null() {
+        return -abi::EINVAL as i32;
+    }
+
+    match task::join(task_id) {
+        Ok((actual, cause)) => {
+            unsafe {
+                status.write(actual);
+                reason.write(cause);
+            }
+            0
+        }
+        Err(error) => task_error(error),
+    }
+}
