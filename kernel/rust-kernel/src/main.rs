@@ -14,10 +14,14 @@ pub mod platform;
 pub mod lab_api;
 
 extern crate alloc;
+mod argv_stack;
 mod elf_validate;
 mod elf_loader;
 mod task;
 mod kernel_api;
+mod time;
+mod sleep;
+mod stdio;
 mod teaching;
 
 // 目前还没有串口驱动。实验一之后，可以在等待前打印 _info 帮助排错。
@@ -337,23 +341,12 @@ fn finish(f: &mut Frame, result: i64) {
 extern "C" fn dispatch(f: &mut Frame) {
     const SCAUSE_TIMER: usize = (1usize << 63) | 5;
 
-    // 来自 S 态：保留三次时钟中断练习的处理逻辑。
+    // 来自 S 态：只接受时钟中断，交给睡眠/抢占模块处理。
     if f.sstatus & (1 << 8) != 0 {
         if f.scause != SCAUSE_TIMER {
             trap_stop(f);
         }
-
-        let ticks = TICKS.fetch_add(1, Relaxed) + 1;
-        let deadline = if ticks < 3 {
-            read_time().wrapping_add(10_000)
-        } else {
-            u64::MAX
-        };
-
-        let ret = sbi::oslab_sbi_time_set_timer(deadline);
-        if ret.error != 0 {
-            trap_stop(f);
-        }
+        crate::sleep::timer();
         return;
     }
 
@@ -399,6 +392,14 @@ extern "C" fn dispatch(f: &mut Frame) {
                     crate::task::write(f.x[10], f.x[11], f.x[12])
                         .map(|n| n as i64)
                 }
+                (Some(_), crate::abi::SYS_SLEEP) => {
+                    crate::sleep::sleep(f.x[10], f.x[11])
+                        .map(|n| n as i64)
+                }
+                (Some(_), crate::abi::SYS_READ) => {
+                    crate::stdio::read_stdin(f.x[10], f.x[11], f.x[12])
+                        .map(|n| n as i64)
+                }
                 (Some(id), crate::abi::SYS_BRK) => {
                     match crate::task::address_space(id) {
                         Some(space) => Ok(
@@ -418,12 +419,9 @@ extern "C" fn dispatch(f: &mut Frame) {
             f.sepc = f.sepc.wrapping_add(4);
         }
 
-        // 用户态时钟中断：取消本次期限，保持 sepc 和寄存器不变。
+        // 用户态时钟中断：检查时间片是否到期，必要时记下抢占请求。
         SCAUSE_TIMER => {
-            let ret = sbi::oslab_sbi_time_set_timer(u64::MAX);
-            if ret.error != 0 {
-                trap_stop(f);
-            }
+            crate::sleep::timer();
         }
 
         // 用户态同步异常：以 -14 结束本次执行。
@@ -436,6 +434,15 @@ extern "C" fn dispatch(f: &mut Frame) {
         }
 
         _ => trap_stop(f),
+    }
+}
+
+/// 陷阱恢复现场前调用。只有本次要返回用户态时，才检查并执行时钟抢占。
+#[unsafe(no_mangle)]
+extern "C" fn pre_user_return(f: &mut Frame) {
+    // sstatus 第 8 位是 SPP：0 表示原来在用户态，1 表示原来在内核态。
+    if f.sstatus & (1 << 8) == 0 {
+        crate::sleep::before_user_return();
     }
 }
 
@@ -2476,26 +2483,35 @@ pub extern "C" fn oslab_main() -> ! {
         unsafe {
             lab_api::oslab_judge_lab_5_testcase();
         }*/
+
         // 实验六
-        //let _ = lab6_brk_shrink_check();
-        /*if let Err(rc) = unsafe { teaching::run("heap") } {
+
+        /*
+        let _ = lab6_brk_shrink_check();
+        if let Err(rc) = unsafe { teaching::run("heap") } {
             let _ = console::oslab_println!("heap: {}", rc);
         }
         unsafe {
             lab_api::oslab_judge_lab_6_case_brk_user_buffer_testcase();
-        }*/
-        //try_pause();
+        }
+        try_pause();
+        */
         
+        // 实验七：打开时钟抢占，然后运行整个实验七评测。
+        /*
+        crate::sleep::enable_preemption();
         unsafe {
-            lab_api::oslab_judge_lab_6_testcase();
+            lab_api::oslab_judge_lab_7_testcase();
         }
-            
+        */
+
+        // 完成实验七的调度与串口输入后重新判定实验四
+        crate::sleep::enable_preemption();
+        unsafe {
+            lab_api::oslab_judge_lab_4_testcase();
         }
+    }
     
-
-    // 实验六
-    
-
     console::flush();
     let stop = sbi::oslab_sbi_system_reset(0, 0);
     let _ = console::write_line(format_args!("shutdown error={}", stop.error));

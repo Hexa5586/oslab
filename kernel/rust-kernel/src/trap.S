@@ -47,6 +47,8 @@ trap_entry:
 
     mv    a0, sp                  # 把帧地址作为第一个参数。
     call  dispatch
+    mv    a0, sp
+    call  pre_user_return         # 返回用户程序前检查是否需要抢占。
 
     ld    t0, 256(sp)
     csrw  sstatus, t0             # 恢复返回所需状态。
@@ -129,7 +131,7 @@ switch_context:
     
     .globl task_enter_user
 task_enter_user:
-    # a0 = satp, a1 = entry, a2 = user sp, a3 = trap stack top
+    # a0 = satp, a1 = entry, a2 = user sp, a3 = trap stack top, a4 = argc
     csrrci t0, sstatus, 2
     csrr   t1, satp
     beq    t1, a0, .Ltask_ready
@@ -145,13 +147,16 @@ task_enter_user:
     li     t0, 0x20
     csrs   sstatus, t0
 
-    addi   t1, a2, 8              # argv 指针放在用户栈顶后 8 字节
+    addi   t1, a2, 8              # argv 指针放在栈顶 argc 的后面 8 字节
     mv     sp, a2
     mv     a1, t1
+    mv     a0, a4                 # 用户程序的 a0 是参数个数
 
-    .irp n,0,3,4,5,6,7,8,9,10,12,13,14,15
+    # 保留 a0（x10）和 a1（x11），其余寄存器清零。
+    .irp n,1,3,4,5,6,7,8,9,12,13,14,15
         mv x\n, zero
     .endr
+
     .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
         mv x\n, zero
     .endr

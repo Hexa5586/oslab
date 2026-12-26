@@ -1,8 +1,12 @@
-//! 单任务槽及任务记录的创建、查询和生命周期管理。
+//! 多个任务槽、就绪队列与轮转调度。
 
 use crate::elf_loader::LoadedProgram;
 use crate::runtime::KernelCell;
+use alloc::collections::VecDeque;
 use core::ffi::c_void;
+
+/// 同时容纳的任务数。退出后等待 `join` 的任务仍占一个槽。
+const CAPACITY: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -15,7 +19,6 @@ pub struct TaskContext {
 #[repr(C, align(16))]
 struct TrapStack([u8; 16384]);
 
-
 const _: () = assert!(core::mem::size_of::<TaskContext>() == 112);
 
 unsafe extern "C" {
@@ -24,7 +27,7 @@ unsafe extern "C" {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
-    /// 任务槽已被占用。
+    /// 所有任务槽都已占用。
     Full,
     /// 下一个任务号超出有符号 64 位正整数范围。
     IdExhausted,
@@ -36,25 +39,65 @@ pub enum Error {
     NoRunnable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TaskState {
+    Runnable,
+    Running,
+    Sleeping,
+    Exited,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Wait {
+    None,
+    Timer(u64),
+    Input,
+}
+
 struct Task {
     id: u64,
     program: LoadedProgram,
-    running: bool,
+    state: TaskState,
+    wait: Wait,
     terminal: Option<(i32, u32)>,
     context: TaskContext,
     trap_stack: TrapStack,
     started: bool,
-    caller_ctx: usize,
 }
 
-struct Slot {
+struct Scheduler {
+    slots: [Option<Task>; CAPACITY],
+    /// 只保存就绪任务的槽下标，队首是下一次要运行的任务。
+    ready: VecDeque<usize>,
+    /// 当前持有处理器的任务槽下标；回到调度器时为 None。
+    current: Option<usize>,
     next_id: u64,
-    task: Option<Task>,
+    /// 保存内核调用者（调度器）的现场，用来从任务切回调度器。
+    boot: TaskContext,
+    started: bool,
 }
 
-static SLOT: KernelCell<Slot> = KernelCell::new(Slot {
+impl Scheduler {
+    /// 是否还有处于睡眠状态的任务。
+    fn has_sleepers(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|task| task.state == TaskState::Sleeping)
+    }
+}
+
+static SCHEDULER: KernelCell<Scheduler> = KernelCell::new(Scheduler {
+    slots: [const { None }; CAPACITY],
+    ready: VecDeque::new(),
+    current: None,
     next_id: 1,
-    task: None,
+    boot: TaskContext {
+        ra: 0,
+        sp: 0,
+        s: [0; 12],
+    },
+    started: false,
 });
 
 unsafe extern "C" {
@@ -63,12 +106,14 @@ unsafe extern "C" {
         entry: usize,
         sp: usize,
         trap_top: usize,
+        argc: usize,
     );
 }
 
 extern "C" fn task_first_entry() -> ! {
-    let (space, entry, user_sp, trap_top) = SLOT.with(|slot| {
-        let task = slot.task.as_ref().unwrap();
+    let (space, entry, user_sp, trap_top, argc) = SCHEDULER.with(|state| {
+        let slot = state.current.expect("首次进入的任务仍在运行");
+        let task = state.slots[slot].as_ref().unwrap();
         let top = unsafe {
             task.trap_stack
                 .0
@@ -80,6 +125,7 @@ extern "C" fn task_first_entry() -> ! {
             task.program.entry,
             task.program.initial_sp,
             top,
+            task.program.argc,
         )
     });
 
@@ -90,7 +136,7 @@ extern "C" fn task_first_entry() -> ! {
     };
 
     unsafe {
-        task_enter_user(satp, entry, user_sp, trap_top);
+        task_enter_user(satp, entry, user_sp, trap_top, argc);
     }
 
     loop {
@@ -98,21 +144,21 @@ extern "C" fn task_first_entry() -> ! {
     }
 }
 
-/// 检查任务槽是否可用，返回下一个候选任务号。
+/// 检查是否还有空任务槽，返回下一个候选任务号。
 /// 只有任务真正创建成功后才递增 next_id，装载失败不浪费任务号。
 pub fn available_id() -> Result<u64, Error> {
-    SLOT.with(|slot| {
-        if slot.task.is_some() {
+    SCHEDULER.with(|state| {
+        if !state.slots.iter().any(|slot| slot.is_none()) {
             return Err(Error::Full);
         }
-        if slot.next_id > i64::MAX as u64 {
+        if state.next_id > i64::MAX as u64 {
             return Err(Error::IdExhausted);
         }
-        Ok(slot.next_id)
+        Ok(state.next_id)
     })
 }
 
-/// 接管已经装载好的程序，登记为待运行任务。
+/// 接管已经装载好的程序，登记为就绪任务并排到队尾。
 pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
     let id = match available_id() {
         Ok(id) => id,
@@ -123,11 +169,17 @@ pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
         }
     };
 
-    SLOT.with(|slot| {
-        slot.task = Some(Task {
+    SCHEDULER.with(|state| {
+        let slot = state
+            .slots
+            .iter()
+            .position(|slot| slot.is_none())
+            .unwrap();
+        state.slots[slot] = Some(Task {
             id,
             program,
-            running: false,
+            state: TaskState::Runnable,
+            wait: Wait::None,
             terminal: None,
             context: TaskContext {
                 ra: 0,
@@ -136,9 +188,9 @@ pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
             },
             trap_stack: TrapStack([0; 16384]),
             started: false,
-            caller_ctx: 0,
         });
-        slot.next_id += 1;
+        state.next_id += 1;
+        state.ready.push_back(slot);
     });
 
     Ok(id)
@@ -146,63 +198,89 @@ pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
 
 /// 返回正在用户态执行或触发系统调用的任务号；内核未执行任务时返回 None。
 pub fn current_id() -> Option<u64> {
-    SLOT.with(|slot| {
-        let task = slot.task.as_ref()?;
-        task.running.then_some(task.id)
+    SCHEDULER.with(|state| {
+        let slot = state.current?;
+        let task = state.slots[slot].as_ref()?;
+        (task.state == TaskState::Running).then_some(task.id)
     })
 }
 
 /// 按任务号借出任务地址空间句柄；任务不存在或已被回收时返回 None。
 pub fn address_space(id: u64) -> Option<*mut c_void> {
-    SLOT.with(|slot| {
-        let task = slot.task.as_ref().filter(|task| task.id == id)?;
-        Some(task.program.space)
+    SCHEDULER.with(|state| {
+        state
+            .slots
+            .iter()
+            .flatten()
+            .find(|task| task.id == id)
+            .map(|task| task.program.space)
     })
 }
 
+/// 从就绪队首取一个任务运行一轮；它主动让出、被抢占、睡眠或退出后回到调用处。
+/// 若就绪队列暂时为空但还有睡眠任务，则等待下一次时钟中断。
 pub fn run_once() -> Result<(), Error> {
-    let mut caller_ctx = TaskContext {
-        ra: 0,
-        sp: 0,
-        s: [0; 12],
+    let (task_satp, task_ctx, boot_ctx) = loop {
+        let picked = SCHEDULER.with(
+            |state| -> Result<Option<(usize, usize, usize)>, Error> {
+                if state.started {
+                    return Err(Error::AlreadyRunning);
+                }
+
+                let Some(slot) = state.ready.pop_front() else {
+                    // 没有就绪任务，但还有睡眠任务时不能直接报错，先等待时钟。
+                    if state.has_sleepers() {
+                        return Ok(None);
+                    }
+                    return Err(Error::NoRunnable);
+                };
+
+                state.current = Some(slot);
+                let boot_ptr = (&raw mut state.boot) as usize;
+
+                let task = state.slots[slot].as_mut().unwrap();
+                if !task.started {
+                    let top = unsafe {
+                        task.trap_stack
+                            .0
+                            .as_mut_ptr()
+                            .add(core::mem::size_of::<TrapStack>()) as usize
+                    };
+                    task.context = TaskContext {
+                        ra: task_first_entry as *const () as usize,
+                        sp: top,
+                        s: [0; 12],
+                    };
+                    task.started = true;
+                }
+
+                let Some(satp) = crate::space_satp(task.program.space) else {
+                    state.current = None;
+                    return Err(Error::NoRunnable);
+                };
+
+                task.state = TaskState::Running;
+                state.started = true;
+                Ok(Some((satp, (&raw mut task.context) as usize, boot_ptr)))
+            },
+        )?;
+
+        match picked {
+            Some(value) => break value,
+            None => unsafe {
+                // 保持 SIE 关闭，只让 STIE 打开。wfi 先等待中断挂起，
+                // 再短暂打开 SIE 让处理函数运行，随后关闭 SIE 重新检查队列。
+                core::arch::asm!(
+                    "wfi",
+                    "csrsi sstatus, 2",
+                    "csrci sstatus, 2",
+                    options(nostack)
+                );
+            },
+        }
     };
-    let caller_ptr = (&raw mut caller_ctx) as usize;
 
-    let (task_satp, task_ctx) = SLOT.with(|slot| -> Result<(usize, usize), Error> {
-        let task = slot.task.as_mut().ok_or(Error::NoRunnable)?;
-
-        if task.running {
-            return Err(Error::AlreadyRunning);
-        }
-        if task.terminal.is_some() {
-            return Err(Error::NoRunnable);
-        }
-
-        if !task.started {
-            let top = unsafe {
-                task.trap_stack
-                    .0
-                    .as_mut_ptr()
-                    .add(core::mem::size_of::<TrapStack>()) as usize
-            };
-
-            task.context = TaskContext {
-                ra: task_first_entry as *const () as usize,
-                sp: top,
-                s: [0; 12],
-            };
-            task.started = true;
-        }
-
-        let Some(satp) = crate::space_satp(task.program.space) else {
-            return Err(Error::NoRunnable);
-        };
-
-        task.running = true;
-        task.caller_ctx = caller_ptr;
-
-        Ok((satp, (&raw mut task.context) as usize))
-    })?;
+    crate::sleep::begin_user_quantum();
 
     let old_satp: usize;
     unsafe {
@@ -223,7 +301,7 @@ pub fn run_once() -> Result<(), Error> {
 
     unsafe {
         switch_context(
-            &raw mut caller_ctx,
+            boot_ctx as *mut TaskContext,
             task_ctx as *const TaskContext,
         );
     }
@@ -242,131 +320,276 @@ pub fn run_once() -> Result<(), Error> {
         }
     }
 
+    SCHEDULER.with(|state| {
+        state.started = false;
+    });
+
     Ok(())
 }
 
+/// 当前任务主动让出：先把自己放回就绪队尾，再切换回调度器。
 pub fn yield_current() {
-    let (task_ctx, caller_ctx) = SLOT.with(|slot| {
-        let task = slot.task.as_mut().unwrap();
-        task.running = false;
+    crate::sleep::end_user_quantum();   // 结束当前时间片
+    let (task_ctx, boot_ctx) = SCHEDULER.with(|state| {
+        let slot = state.current.take().expect("有任务正在运行");
 
-        (
-            (&raw mut task.context) as usize,
-            task.caller_ctx,
-        )
+        let task_ctx = {
+            let task = state.slots[slot].as_mut().unwrap();
+            task.state = TaskState::Runnable;
+            (&raw mut task.context) as usize
+        };
+        state.ready.push_back(slot);
+
+        (task_ctx, (&raw mut state.boot) as usize)
     });
 
     unsafe {
         switch_context(
             task_ctx as *mut TaskContext,
-            caller_ctx as *const TaskContext,
+            boot_ctx as *const TaskContext,
         );
     }
 }
 
+/// 当前任务退出：保存退出结果并永久交回处理器，由 `join` 负责回收。
 pub fn finish_current(status: i64, reason: u32) {
-    let (task_ctx, caller_ctx) = SLOT.with(|slot| {
-        let task = slot.task.as_mut().unwrap();
-        task.running = false;
+    let (task_ctx, boot_ctx, task_id) = SCHEDULER.with(|state| {
+        let slot = state.current.take().expect("有任务正在运行");
+        let task = state.slots[slot].as_mut().unwrap();
+        task.state = TaskState::Exited;
         task.terminal = Some((status as i32, reason));
 
         (
             (&raw mut task.context) as usize,
-            task.caller_ctx,
+            (&raw mut state.boot) as usize,
+            task.id,
         )
     });
+
+    // 若退出任务正持有标准输入，撤销它的输入权。
+    crate::stdio::on_task_exit(task_id);
+    crate::sleep::end_user_quantum();
 
     unsafe {
         switch_context(
             task_ctx as *mut TaskContext,
-            caller_ctx as *const TaskContext,
+            boot_ctx as *const TaskContext,
         );
     }
 }
 
-/// 运行当前任务直到退出或发生用户异常，把完整结果保存在 terminal 中。
-/*pub fn run() -> Result<(), Error> {
-    let (space, entry, initial_sp) = SLOT.with(|slot| {
-        let task = slot.task.as_mut().ok_or(Error::NoRunnable)?;
-        if task.running {
-            return Err(Error::AlreadyRunning);
-        }
-        if task.terminal.is_some() {
-            return Err(Error::NoRunnable);
-        }
+/// 让当前任务睡到绝对拍数 deadline，暂时离开就绪队列。
+/// 到期后由时钟中断放回就绪队尾，轮到它运行时从本次调用返回。
+pub fn sleep_current(deadline: u64) {
+    let (task_ctx, boot_ctx) = SCHEDULER.with(|state| {
+        let slot = state.current.take().expect("有任务正在运行");
+        let task = state.slots[slot].as_mut().unwrap();
+        task.state = TaskState::Sleeping;
+        task.wait = Wait::Timer(deadline);
 
-        task.running = true;
-        Ok((
-            task.program.space,
-            task.program.entry,
-            task.program.initial_sp,
-        ))
-    })?;
-
-    let mut result = crate::lab_api::OslabUserResult {
-        status: 0,
-        reason: 0,
-    };
-
-    let rc = unsafe {
-        crate::oslab_space_execute(
-            space,
-            entry as u64,
-            initial_sp as u64,
-            &raw mut result,
-        )
-    };
-    assert_eq!(rc, 0, "已经装载好的任务应能进入用户态");
-
-    SLOT.with(|slot| {
-        let task = slot.task.as_mut().unwrap();
-        task.terminal = Some((result.status as i32, result.reason as u32));
-        task.running = false;
+        ((&raw mut task.context) as usize, (&raw mut state.boot) as usize)
     });
 
-    Ok(())
-}*/
-pub fn run() -> Result<(), Error> {
-    loop {
-        let finished = SLOT.with(|slot| -> Result<bool, Error> {
-            let task = slot.task.as_ref().ok_or(Error::NoRunnable)?;
-            Ok(task.terminal.is_some())
-        })?;
+    // 任务已经标记为睡眠，这里重设时钟时会同时考虑它的睡眠期限。
+    crate::sleep::end_user_quantum();
 
-        if finished {
-            return Ok(());
+    unsafe {
+        switch_context(
+            task_ctx as *mut TaskContext,
+            boot_ctx as *const TaskContext,
+        );
+    }
+}
+
+/// 让当前任务等待标准输入，暂时离开就绪队列。
+/// 串口收到字节日志或输入权变更后，由 wake_input 放回就绪队尾。
+pub fn block_input() {
+    let (task_ctx, boot_ctx) = SCHEDULER.with(|state| {
+        let slot = state.current.take().expect("有任务正在运行");
+        let task = state.slots[slot].as_mut().unwrap();
+        task.state = TaskState::Sleeping;
+        task.wait = Wait::Input;
+
+        ((&raw mut task.context) as usize, (&raw mut state.boot) as usize)
+    });
+
+    crate::sleep::end_user_quantum();
+
+    unsafe {
+        switch_context(
+            task_ctx as *mut TaskContext,
+            boot_ctx as *const TaskContext,
+        );
+    }
+}
+
+/// 是否还有任务在等待标准输入。
+pub fn has_input_waiters() -> bool {
+    SCHEDULER.with(|state| {
+        state.slots.iter().flatten().any(|task| task.wait == Wait::Input)
+    })
+}
+
+/// 按任务号叫醒正在等待输入的任务。找到并重新入队时返回 true。
+pub fn wake_input(id: u64) -> bool {
+    SCHEDULER.with(|state| {
+        let slot = state.slots.iter().position(|entry| {
+            entry
+                .as_ref()
+                .is_some_and(|task| task.id == id && task.wait == Wait::Input)
+        });
+
+        let Some(slot) = slot else {
+            return false;
+        };
+
+        {
+            let task = state.slots[slot].as_mut().unwrap();
+            task.wait = Wait::None;
+            task.state = TaskState::Runnable;
+        }
+        state.ready.push_back(slot);
+        true
+    })
+}
+
+/// 任务号存在且尚未退出时返回 true。
+pub fn is_live(id: u64) -> bool {
+    SCHEDULER.with(|state| {
+        state
+            .slots
+            .iter()
+            .flatten()
+            .find(|task| task.id == id)
+            .is_some_and(|task| task.state != TaskState::Exited)
+    })
+}
+
+/// 以本次中断读到的 now 为准，唤醒所有已经到期的睡眠任务并返回个数。
+/// 先唤醒等待最久的一个；期限相同时按任务号从小到大。
+pub fn wake_due(now: u64) -> usize {
+    SCHEDULER.with(|state| {
+        let mut count = 0;
+
+        loop {
+            let next = state
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| {
+                    let task = entry.as_ref()?;
+                    let Wait::Timer(deadline) = task.wait else {
+                        return None;
+                    };
+                    crate::time::reached(now, deadline).then_some((
+                        slot,
+                        now.wrapping_sub(deadline),
+                        task.id,
+                    ))
+                })
+                .max_by(|a, b| {
+                    a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2))
+                });
+
+            let Some((slot, _, _)) = next else {
+                break;
+            };
+
+            {
+                let task = state.slots[slot].as_mut().unwrap();
+                task.wait = Wait::None;
+                task.state = TaskState::Runnable;
+            }
+            state.ready.push_back(slot);
+            count += 1;
+        }
+
+        count
+    })
+}
+
+/// 返回距离 now 最近的睡眠到期拍数；当前没有睡眠任务时返回 None。
+pub fn next_sleep_deadline(now: u64) -> Option<u64> {
+    SCHEDULER.with(|state| {
+        state
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|task| {
+                let Wait::Timer(deadline) = task.wait else {
+                    return None;
+                };
+                Some(deadline)
+            })
+            .min_by_key(|deadline| {
+                if crate::time::reached(now, *deadline) {
+                    0
+                } else {
+                    deadline.wrapping_sub(now)
+                }
+            })
+    })
+}
+
+/// 当前运行任务的地址空间句柄；没有任务正在运行时返回 None。
+pub fn current_space() -> Option<*mut c_void> {
+    SCHEDULER.with(|state| {
+        let slot = state.current?;
+        let task = state.slots[slot].as_ref()?;
+        (task.state == TaskState::Running).then_some(task.program.space)
+    })
+}
+
+/// 连续调度，直到既没有就绪任务，也没有睡眠任务。
+pub fn run() -> Result<(), Error> {
+    let mut did_any = false;
+
+    loop {
+        let (has_ready, has_sleepers) = SCHEDULER.with(|state| {
+            (!state.ready.is_empty(), state.has_sleepers())
+        });
+
+        if !has_ready && !has_sleepers {
+            return if did_any { Ok(()) } else { Err(Error::NoRunnable) };
         }
 
         run_once()?;
+        did_any = true;
     }
 }
 
 /// 等待指定任务结束并回收其地址空间。
 pub fn join(id: u64) -> Result<(i32, u32), Error> {
-    let finished = SLOT.with(|slot| {
-        let task = slot
-            .task
-            .as_ref()
-            .filter(|task| task.id == id)
-            .ok_or(Error::NotJoinable)?;
-        Ok(task.terminal.is_some())
-    })?;
+    loop {
+        let found = SCHEDULER.with(|state| {
+            let slot = state
+                .slots
+                .iter()
+                .position(|slot| {
+                    slot.as_ref().is_some_and(|task| task.id == id)
+                })
+                .ok_or(Error::NotJoinable)?;
+            Ok::<(usize, Option<(i32, u32)>), Error>((
+                slot,
+                state.slots[slot].as_ref().unwrap().terminal,
+            ))
+        })?;
 
-    // 任务尚未结束则同步推进它运行到结束。
-    if !finished {
-        run()?;
+        if let Some(result) = found.1 {
+            let task = SCHEDULER.with(|state| state.slots[found.0].take());
+            let task = task.expect("已结束任务仍在任务表中");
+            assert_eq!(task.program.release(), 0, "回收任务地址空间失败");
+            return Ok(result);
+        }
+
+        // 目标还没结束，先继续调度下一轮。
+        run_once()?;
     }
-
-    // 此时已经回到内核页表，可以取走任务并释放其空间。
-    let task = SLOT.with(|slot| slot.task.take().unwrap());
-    assert_eq!(task.program.release(), 0, "回收任务地址空间失败");
-
-    Ok(task.terminal.unwrap())
 }
 
 /// 检查用户态读缓冲区整个范围都有 U 和 R 权限。
 /// 返回正错误号：75 表示地址加法溢出，14 表示越界、缺页或不可读。
-fn validate_user_read(
+pub fn validate_user_read(
     space: *mut core::ffi::c_void,
     address: usize,
     count: usize,
@@ -413,7 +636,99 @@ fn validate_user_read(
     Ok(())
 }
 
-/// 把当前任务用户地址 `address` 起的 `count` 字节写到串口。
+/// 检查用户态写缓冲区整个范围都有 U 和 W 权限。
+pub fn validate_user_write(
+    space: *mut core::ffi::c_void,
+    address: usize,
+    count: usize,
+) -> Result<(), i64> {
+    if count == 0 {
+        return Ok(());
+    }
+
+    let Some(end) = address.checked_add(count) else {
+        return Err(crate::abi::EOVERFLOW);
+    };
+
+    if address < 0x10000 || end > 0x3fffff_0000 {
+        return Err(crate::abi::EFAULT);
+    }
+
+    let mut page = address & !4095;
+    while page < end {
+        let mut mapping = crate::lab_api::OslabMapping {
+            physical: 0,
+            permissions: 0,
+            page_bytes: 0,
+        };
+
+        let rc = unsafe {
+            crate::oslab_space_lookup(
+                space,
+                page as u64,
+                &raw mut mapping,
+            )
+        };
+        if rc != 0 {
+            return Err(crate::abi::EFAULT);
+        }
+
+        // 必须允许用户访问且允许写入。
+        if mapping.permissions & 8 == 0 || mapping.permissions & 2 == 0 {
+            return Err(crate::abi::EFAULT);
+        }
+
+        page += 4096;
+    }
+
+    Ok(())
+}
+
+/// 从用户地址 address 复制 out.len() 字节到内核缓冲区。
+pub fn copy_from_user(
+    space: *mut core::ffi::c_void,
+    address: usize,
+    out: &mut [u8],
+) -> Result<(), i64> {
+    let copied = crate::oslab_space_copy_in(
+        space,
+        out.as_mut_ptr().cast(),
+        address as u64,
+        out.len() as u64,
+    );
+
+    if copied == out.len() as i64 {
+        Ok(())
+    } else if copied == -(crate::abi::EOVERFLOW as i64) {
+        Err(crate::abi::EOVERFLOW)
+    } else {
+        Err(crate::abi::EFAULT)
+    }
+}
+
+/// 把内核缓冲区 data 复制到用户地址 address。
+pub fn copy_to_user(
+    space: *mut core::ffi::c_void,
+    address: usize,
+    data: &[u8],
+) -> Result<(), i64> {
+    let copied = crate::oslab_space_copy_out(
+        space,
+        address as u64,
+        data.as_ptr().cast(),
+        data.len() as u64,
+    );
+
+    if copied == data.len() as i64 {
+        Ok(())
+    } else if copied == -(crate::abi::EOVERFLOW as i64) {
+        Err(crate::abi::EOVERFLOW)
+    } else {
+        Err(crate::abi::EFAULT)
+    }
+}
+
+/// 把当前任务用户地址 address 起的 count 字节写到串口。
 /// `fd` 1 或 2 都写串口；成功返回实际字节数，失败返回正错误号。
 pub fn write(fd: usize, address: usize, count: usize) -> Result<usize, i64> {
     if fd != 1 && fd != 2 {
@@ -423,12 +738,10 @@ pub fn write(fd: usize, address: usize, count: usize) -> Result<usize, i64> {
         return Ok(0);
     }
 
-    let space = SLOT.with(|slot| {
-        let task = slot.task.as_ref()?;
-        if !task.running {
-            return None;
-        }
-        Some(task.program.space)
+    let space = SCHEDULER.with(|state| {
+        let slot = state.current?;
+        let task = state.slots[slot].as_ref()?;
+        (task.state == TaskState::Running).then_some(task.program.space)
     });
 
     let Some(space) = space else {

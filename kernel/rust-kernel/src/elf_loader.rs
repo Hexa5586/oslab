@@ -1,13 +1,13 @@
 //! 按 ELF 程序头建立私有地址空间、装入各段并准备无参数用户栈。
 
 use crate::abi;
+use crate::argv_stack;
 use crate::elf_validate::{self, Image, Segment};
 use core::ffi::c_void;
 
 const PAGE: usize = 4096;
-const STACK_TOP: usize = abi::USER_STACK_TOP as usize;
 const STACK_PAGES: usize = abi::USER_STACK_SIZE as usize / PAGE;
-const STACK_LOW: usize = STACK_TOP - STACK_PAGES * PAGE;
+const STACK_LOW: usize = argv_stack::STACK_TOP - STACK_PAGES * PAGE;
 
 // 当前映射接口使用课程权限位：R=1、W=2、X=4、U=8。
 const STACK_PERMISSIONS: u64 = 1 | 2 | 8;
@@ -16,6 +16,8 @@ pub struct LoadedProgram {
     pub space: *mut c_void,
     pub entry: usize,
     pub initial_sp: usize,
+    /// 已写进用户栈的参数个数
+    pub argc: usize,
 }
 
 unsafe impl Send for LoadedProgram {}
@@ -94,9 +96,11 @@ fn map_segment(
     Ok(())
 }
 
-/// 校验并装入一个无参数 ELF。失败时回收本次已建立的全部页和页表。
-pub fn load(file: &[u8]) -> Result<LoadedProgram, i32> {
+/// 校验并装入 ELF，把 args 排成用户启动参数帧后写入用户栈。
+/// 失败时回收本次已建立的全部页和页表。
+pub fn load(file: &[u8], args: &[&[u8]]) -> Result<LoadedProgram, i32> {
     let image = elf_validate::parse(file).map_err(|_| -8i32)?;
+    let frame = argv_stack::Frame::prepare(args).map_err(|_| -22i32)?;
 
     let mut space: *mut c_void = core::ptr::null_mut();
     let rc = crate::oslab_space_create(&raw mut space);
@@ -132,16 +136,16 @@ pub fn load(file: &[u8]) -> Result<LoadedProgram, i32> {
             return Err(rc);
         }
 
-        // argc、argv[0]、envp[0] 和 8 字节对齐空位全部为零，共 32 字节。
-        let initial_sp = STACK_TOP - 32;
-        let zeros = [0u8; 32];
+        // 把参数个数、指针表和字符串一次性复制到新任务的用户栈。
+        let initial_sp = frame.sp;
         let copied = crate::oslab_space_copy_out(
             space,
             initial_sp as u64,
-            zeros.as_ptr().cast(),
-            zeros.len() as u64,
+            frame.bytes.as_ptr().cast(),
+            frame.bytes.len() as u64,
         );
-        if copied != zeros.len() as i64 {
+
+        if copied != frame.bytes.len() as i64 {
             return Err(if copied < 0 {
                 copied as i32
             } else {
@@ -153,6 +157,7 @@ pub fn load(file: &[u8]) -> Result<LoadedProgram, i32> {
             space,
             entry: image.entry,
             initial_sp,
+            argc: args.len(),
         })
     })();
 
