@@ -23,6 +23,7 @@ mod time;
 mod sleep;
 mod stdio;
 mod teaching;
+mod mq;
 
 // 目前还没有串口驱动。实验一之后，可以在等待前打印 _info 帮助排错。
 #[panic_handler]
@@ -407,6 +408,39 @@ extern "C" fn dispatch(f: &mut Frame) {
                         ),
                         None => Err(crate::abi::EFAULT),
                     }
+                }
+                (Some(id), crate::abi::SYS_MQ_CREATE) => {
+                    crate::mq::result(crate::mq::sys_create(id))
+                }
+                (Some(id), crate::abi::SYS_MQ_SEND) => {
+                    match crate::task::address_space(id) {
+                        Some(space) => crate::mq::result(
+                            crate::mq::sys_send(
+                                space,
+                                id,
+                                f.x[10] as u64,
+                                f.x[11] as u64,
+                            )
+                        ),
+                        None => Err(crate::abi::EFAULT),
+                    }
+                }
+                (Some(id), crate::abi::SYS_MQ_RECV) => {
+                    match crate::task::address_space(id) {
+                        Some(space) => crate::mq::result(
+                            crate::mq::sys_recv(
+                                space,
+                                f.x[10] as u64,
+                                f.x[11] as u64,
+                            )
+                        ),
+                        None => Err(crate::abi::EFAULT),
+                    }
+                }
+                (Some(id), crate::abi::SYS_MQ_DESTROY) => {
+                    crate::mq::result(
+                        crate::mq::sys_destroy(id, f.x[10] as u64)
+                    )
                 }
                 _ => Err(crate::abi::ENOSYS),
             };
@@ -2506,9 +2540,22 @@ pub extern "C" fn oslab_main() -> ! {
         */
 
         // 完成实验七的调度与串口输入后重新判定实验四
-        crate::sleep::enable_preemption();
+        /*crate::sleep::enable_preemption();
         unsafe {
             lab_api::oslab_judge_lab_4_testcase();
+        }*/
+        // 实验八
+        /*if let Err(rc) = unsafe { teaching::run("mq-fifo") } {
+            let _ = console::oslab_println!("mq-fifo: {}", rc);
+        }*/
+        /*unsafe {
+            lab_api::oslab_judge_lab_8_case_mq_bad_pointer_testcase();
+        }*/
+        /*if let Err(rc) = unsafe { teaching::run("mq") } {
+            let _ = console::oslab_println!("mq: {}", rc);
+        }*/
+        unsafe {
+            lab_api::oslab_judge_lab_8_testcase();
         }
     }
     

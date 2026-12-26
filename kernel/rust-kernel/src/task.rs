@@ -52,6 +52,7 @@ enum Wait {
     None,
     Timer(u64),
     Input,
+    Queue(u64),
 }
 
 struct Task {
@@ -368,6 +369,7 @@ pub fn finish_current(status: i64, reason: u32) {
 
     // 若退出任务正持有标准输入，撤销它的输入权。
     crate::stdio::on_task_exit(task_id);
+    crate::mq::on_task_exit(task_id);
     crate::sleep::end_user_quantum();
 
     unsafe {
@@ -422,6 +424,26 @@ pub fn block_input() {
         );
     }
 }
+/// 让当前任务等待指定队列，暂时离开就绪队列。
+pub fn block_on_queue(queue: u64) {
+    let (task_ctx, boot_ctx) = SCHEDULER.with(|state| {
+        let slot = state.current.take().expect("有任务正在运行");
+        let task = state.slots[slot].as_mut().unwrap();
+        task.state = TaskState::Sleeping;
+        task.wait = Wait::Queue(queue);
+
+        ((&raw mut task.context) as usize, (&raw mut state.boot) as usize)
+    });
+
+    crate::sleep::end_user_quantum();
+
+    unsafe {
+        switch_context(
+            task_ctx as *mut TaskContext,
+            boot_ctx as *const TaskContext,
+        );
+    }
+}
 
 /// 是否还有任务在等待标准输入。
 pub fn has_input_waiters() -> bool {
@@ -450,6 +472,53 @@ pub fn wake_input(id: u64) -> bool {
         }
         state.ready.push_back(slot);
         true
+    })
+}
+/// 叫醒等待该队列的一个任务。
+pub fn wake_one_queue_waiter(queue: u64) -> bool {
+    SCHEDULER.with(|state| {
+        let slot = state.slots.iter().position(|entry| {
+            entry.as_ref().is_some_and(|task| {
+                task.state == TaskState::Sleeping
+                    && task.wait == Wait::Queue(queue)
+            })
+        });
+
+        let Some(slot) = slot else {
+            return false;
+        };
+
+        {
+            let task = state.slots[slot].as_mut().unwrap();
+            task.wait = Wait::None;
+            task.state = TaskState::Runnable;
+        }
+        state.ready.push_back(slot);
+        true
+    })
+}
+
+/// 叫醒等待该队列的所有任务。
+pub fn wake_all_queue_waiters(queue: u64) -> usize {
+    SCHEDULER.with(|state| {
+        let mut count = 0;
+
+        for slot in 0..CAPACITY {
+            let matched = state.slots[slot].as_ref().is_some_and(|task| {
+                task.state == TaskState::Sleeping
+                    && task.wait == Wait::Queue(queue)
+            });
+
+            if matched {
+                let task = state.slots[slot].as_mut().unwrap();
+                task.wait = Wait::None;
+                task.state = TaskState::Runnable;
+                state.ready.push_back(slot);
+                count += 1;
+            }
+        }
+
+        count
     })
 }
 
