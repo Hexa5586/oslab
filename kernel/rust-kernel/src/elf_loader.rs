@@ -107,6 +107,20 @@ pub fn load(file: &[u8]) -> Result<LoadedProgram, i32> {
     let result = (|| -> Result<LoadedProgram, i32> {
         map_segments(space, file, &image)?;
 
+        let mut brk_initial = 0usize;
+        for segment in &image.loads {
+            if segment.page_end > brk_initial {
+                brk_initial = segment.page_end;
+            }
+        }
+        if brk_initial == 0 {
+            return Err(-8);
+        }
+        let rc = crate::oslab_space_brk_init(space, brk_initial as u64);
+        if rc != 0 {
+            return Err(rc);
+        }
+
         // 16 页可读写用户栈，栈下方的保护页保持未映射。
         let rc = crate::oslab_space_map_zeroed_range(
             space,

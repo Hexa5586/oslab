@@ -112,3 +112,48 @@ enter_user:
     .globl resume
 resume:
     ret                           # 恢复内核现场后按 ra 返回调用处。
+    
+    .globl switch_context
+switch_context:
+    sd ra, 0(a0)
+    sd sp, 8(a0)
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11
+        sd s\n, ((\n + 2) * 8)(a0)
+    .endr
+    ld ra, 0(a1)
+    ld sp, 8(a1)
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11
+        ld s\n, ((\n + 2) * 8)(a1)
+    .endr
+    ret
+    
+    .globl task_enter_user
+task_enter_user:
+    # a0 = satp, a1 = entry, a2 = user sp, a3 = trap stack top
+    csrrci t0, sstatus, 2
+    csrr   t1, satp
+    beq    t1, a0, .Ltask_ready
+    csrw   satp, a0
+    sfence.vma
+.Ltask_ready:
+    fence.i
+    csrw   sepc, a1
+    csrw   sscratch, a3
+
+    li     t0, 0x100
+    csrc   sstatus, t0
+    li     t0, 0x20
+    csrs   sstatus, t0
+
+    addi   t1, a2, 8              # argv 指针放在用户栈顶后 8 字节
+    mv     sp, a2
+    mv     a1, t1
+
+    .irp n,0,3,4,5,6,7,8,9,10,12,13,14,15
+        mv x\n, zero
+    .endr
+    .irp n,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        mv x\n, zero
+    .endr
+
+    sret

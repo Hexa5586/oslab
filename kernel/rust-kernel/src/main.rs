@@ -286,7 +286,7 @@ static mut SAVED: Saved = Saved {
     sstatus: 0,
     satp: 0,
 };
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn read_time() -> u64 {
     let now: u64;
@@ -365,19 +365,31 @@ extern "C" fn dispatch(f: &mut Frame) {
     match f.scause {
         // U 态 ecall 且调用号为 93：exit。
         8 if f.x[17] == 93 => {
-            // ELF 任务通过 join 只交付退出值低 8 位。
-            // 实验三短程序仍保留完整退出值。
-            let code = if crate::task::current_id().is_some() {
-                f.x[10] & 0xff
+            if crate::task::current_id().is_some() {
+                let code = f.x[10] & 0xff;
+                let result = if code <= i32::MAX as usize {
+                    code as i64
+                } else {
+                    -22
+                };
+                crate::task::finish_current(result, 1);
             } else {
-                f.x[10]
-            };
-            let result = if code <= i32::MAX as usize {
-                code as i64
-            } else {
-                -22
-            };
-            finish(f, result);
+                let code = f.x[10];
+                let result = if code <= i32::MAX as usize {
+                    code as i64
+                } else {
+                    -22
+                };
+                finish(f, result);
+            }
+        }
+
+        8 if f.x[17] == crate::abi::SYS_YIELD
+            && crate::task::current_id().is_some() =>
+        {
+            f.x[10] = 0;
+            f.sepc = f.sepc.wrapping_add(4);
+            crate::task::yield_current();
         }
 
         // 其他 ecall：ELF 任务支持 write(64)，其余返回 -38。
@@ -386,6 +398,14 @@ extern "C" fn dispatch(f: &mut Frame) {
                 (Some(_), crate::abi::SYS_WRITE) => {
                     crate::task::write(f.x[10], f.x[11], f.x[12])
                         .map(|n| n as i64)
+                }
+                (Some(id), crate::abi::SYS_BRK) => {
+                    match crate::task::address_space(id) {
+                        Some(space) => Ok(
+                            crate::oslab_space_brk(space, f.x[10] as u64) as i64
+                        ),
+                        None => Err(crate::abi::EFAULT),
+                    }
                 }
                 _ => Err(crate::abi::ENOSYS),
             };
@@ -408,7 +428,11 @@ extern "C" fn dispatch(f: &mut Frame) {
 
         // 用户态同步异常：以 -14 结束本次执行。
         cause if cause & (1usize << 63) == 0 => {
-            finish(f, -14);
+            if crate::task::current_id().is_some() {
+                crate::task::finish_current(-14, 2);
+            } else {
+                finish(f, -14);
+            }
         }
 
         _ => trap_stop(f),
@@ -575,6 +599,28 @@ struct AddressSpace {
     magic: u64,
     root_pa: u64,
     task_owned: bool,
+    brk_initial: u64,
+    brk_current: u64,
+}
+
+pub(crate) fn space_satp(space: *mut core::ffi::c_void) -> Option<usize> {
+    if space.is_null() || (space as usize) & 7 != 0 {
+        return None;
+    }
+
+    let handle = space as *const AddressSpace;
+    let magic = unsafe { (*handle).magic };
+    let root_pa = unsafe { (*handle).root_pa };
+
+    if magic != SPACE_MAGIC
+        || root_pa & 4095 != 0
+        || root_pa < POOL_START
+        || root_pa >= POOL_END
+    {
+        return None;
+    }
+
+    Some((8usize << 60) | ((root_pa >> 12) as usize))
 }
 
 // 任务地址空间的标记和释放
@@ -809,11 +855,13 @@ pub extern "C" fn oslab_space_create(
         return rc;
     }
 
-    let handle = handle_mem.as_ptr() as *mut AddressSpace;
+     let handle = handle_mem.as_ptr() as *mut AddressSpace;
     unsafe {
         (*handle).magic = SPACE_MAGIC;
         (*handle).root_pa = root_pa;
         (*handle).task_owned = false;
+        (*handle).brk_initial = 0;
+        (*handle).brk_current = 0;
         space.write(handle.cast());
     }
 
@@ -2076,6 +2124,214 @@ fn lab4_compare_spaces() -> i32 {
     0
 }
 
+// 实验五
+#[unsafe(no_mangle)]
+pub extern "C" fn oslab_space_brk_init(
+    space: *mut core::ffi::c_void,
+    initial: u64,
+) -> i32 {
+    if space.is_null() || (space as usize) & 7 != 0 {
+        return -22;
+    }
+
+    let handle = space as *mut AddressSpace;
+    let magic = unsafe { (*handle).magic };
+    let root_pa = unsafe { (*handle).root_pa };
+
+    if magic != SPACE_MAGIC
+        || root_pa & 4095 != 0
+        || root_pa < POOL_START
+        || root_pa >= POOL_END
+    {
+        return -22;
+    }
+
+    if initial & 4095 != 0
+        || initial < 0x10000
+        || initial > 0x3ffffd_f000
+    {
+        return -22;
+    }
+
+    if unsafe { (*handle).brk_initial } != 0 {
+        return -17;
+    }
+
+    unsafe {
+        (*handle).brk_initial = initial;
+        (*handle).brk_current = initial;
+    }
+
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn oslab_space_brk(
+    space: *mut core::ffi::c_void,
+    requested: u64,
+) -> u64 {
+    if space.is_null() || (space as usize) & 7 != 0 {
+        return 0;
+    }
+
+    let handle = space as *mut AddressSpace;
+    let magic = unsafe { (*handle).magic };
+    let root_pa = unsafe { (*handle).root_pa };
+
+    if magic != SPACE_MAGIC
+        || root_pa & 4095 != 0
+        || root_pa < POOL_START
+        || root_pa >= POOL_END
+    {
+        return 0;
+    }
+
+    let initial = unsafe { (*handle).brk_initial };
+    let old_break = unsafe { (*handle).brk_current };
+
+    if initial == 0 {
+        return 0;
+    }
+
+    if requested == 0 {
+        return old_break;
+    }
+
+    if requested < initial || requested > 0x3ffffd_f000 {
+        return old_break;
+    }
+
+    let old_end = (old_break + 4095) & !4095;
+    let new_end = (requested + 4095) & !4095;
+
+    if old_end < new_end {
+        let pages = (new_end - old_end) / 4096;
+        let rc = oslab_space_map_zeroed_range(space, old_end, pages, 11);
+        if rc != 0 {
+            return old_break;
+        }
+    } else if new_end < old_end {
+        let mut va = new_end;
+        while va < old_end {
+            let mut pa: u64 = 0;
+            let rc = oslab_space_unmap(space, va, &raw mut pa);
+            if rc != 0 {
+                return old_break;
+            }
+            let _ = oslab_page_free(pa);
+            va += 4096;
+        }
+    }
+
+    unsafe {
+        (*handle).brk_current = requested;
+    }
+
+    requested
+}
+
+fn lab6_brk_shrink_check() -> i32 {
+    let mut space: *mut core::ffi::c_void = core::ptr::null_mut();
+
+    let rc = oslab_space_create(&raw mut space);
+    if rc != 0 {
+        let _ = console::oslab_println!("create={}", rc);
+        return rc;
+    }
+
+    let rc = oslab_space_brk_init(space, 0x13000);
+    if rc != 0 {
+        let _ = console::oslab_println!("brk_init={}", rc);
+        let _ = oslab_space_destroy(space);
+        return rc;
+    }
+
+    let b = oslab_space_brk(space, 0x14011);
+    if b != 0x14011 {
+        let _ = console::oslab_println!("grow={:#x}", b);
+        let _ = oslab_space_destroy(space);
+        return -1;
+    }
+
+    let v1 = 0x5au8;
+    let v2 = 0xa5u8;
+    let n1 = oslab_space_copy_out(
+        space,
+        0x14000,
+        (&raw const v1) as *const core::ffi::c_void,
+        1,
+    );
+    let n2 = oslab_space_copy_out(
+        space,
+        0x14010,
+        (&raw const v2) as *const core::ffi::c_void,
+        1,
+    );
+
+    let b = oslab_space_brk(space, 0x14001);
+    let mut r1 = 0u8;
+    let n3 = oslab_space_copy_in(
+        space,
+        (&raw mut r1) as *mut core::ffi::c_void,
+        0x14000,
+        1,
+    );
+
+    let b2 = oslab_space_brk(space, 0x14000);
+    let mut r2 = 0u8;
+    let n4 = oslab_space_copy_in(
+        space,
+        (&raw mut r2) as *mut core::ffi::c_void,
+        0x14000,
+        1,
+    );
+
+    let _ = console::oslab_println!(
+        "brk={:#x}->{:#x}->{:#x}",
+        b,
+        b,
+        b2
+    );
+    let _ = console::oslab_println!(
+        "write={} {} read_same_page={} value=0x{:x} read_unmapped={}",
+        n1,
+        n2,
+        n3,
+        r1,
+        n4
+    );
+
+    let _ = oslab_space_destroy(space);
+    0
+}
+
+fn try_pause() {
+    let id = match unsafe { teaching::create(c"teaching/pause.elf", &[]) } {
+        Ok(id) => id,
+        Err(rc) => {
+            let _ = console::oslab_println!("create: {}", rc);
+            return;
+        }
+    };
+
+    let rc = unsafe { lab_api::oslab_task_run_once() };
+    if rc == 0 {
+        let _ = console::oslab_println!("[内核] 第一次 run_once 已返回");
+    } else {
+        let _ = console::oslab_println!("run_once: {}", rc);
+    }
+
+    let (mut status, mut reason) = (-1, 0);
+    let rc = unsafe {
+        lab_api::oslab_task_join(id, &raw mut status, &raw mut reason)
+    };
+
+    let _ = console::oslab_println!(
+        "[内核] join={} reason={} status={}",
+        rc, reason, status
+    );
+}
+
 /// 汇编启动时已启用 Sv39，准备好内核栈和内核堆。
 /// 函数签名中的 `!` 表示它不会返回给启动代码。
 #[unsafe(no_mangle)]
@@ -2208,7 +2464,8 @@ pub extern "C" fn oslab_main() -> ! {
     // 实验五：先试跑 hello，再运行不带文件名的 cat。
     let rc = unsafe { pages::map_pool() };
     if rc == 0 {
-        let result = unsafe {
+
+        /*let result = unsafe {
             teaching::run("hello")
                 .and_then(|_| teaching::run("cat"))
         };
@@ -2218,8 +2475,26 @@ pub extern "C" fn oslab_main() -> ! {
 
         unsafe {
             lab_api::oslab_judge_lab_5_testcase();
+        }*/
+        // 实验六
+        //let _ = lab6_brk_shrink_check();
+        /*if let Err(rc) = unsafe { teaching::run("heap") } {
+            let _ = console::oslab_println!("heap: {}", rc);
         }
-    }
+        unsafe {
+            lab_api::oslab_judge_lab_6_case_brk_user_buffer_testcase();
+        }*/
+        //try_pause();
+        
+        unsafe {
+            lab_api::oslab_judge_lab_6_testcase();
+        }
+            
+        }
+    
+
+    // 实验六
+    
 
     console::flush();
     let stop = sbi::oslab_sbi_system_reset(0, 0);

@@ -95,6 +95,11 @@ pub extern "C" fn oslab_task_run() -> i32 {
     task::run().map_or_else(task_error, |_| 0)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn oslab_task_run_once() -> i32 {
+    task::run_once().map_or_else(task_error, |_| 0)
+}
+
 /// 等待并回收任务，成功时写入退出状态和原因；失败时保留输出原值。
 ///
 /// # Safety
