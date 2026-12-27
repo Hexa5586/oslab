@@ -24,6 +24,8 @@ mod sleep;
 mod stdio;
 mod teaching;
 mod mq;
+mod minifs;
+mod minifs_user;
 
 // 目前还没有串口驱动。实验一之后，可以在等待前打印 _info 帮助排错。
 #[panic_handler]
@@ -158,6 +160,49 @@ fn try_heap() {
 unsafe extern "C" {
     static mut __ramdisk_start: u8;
     static __ramdisk_used_end: u8;
+}
+
+// 从课程内存盘的两端算出实际镜像长度，再挂载这份镜像。
+fn mount_course() -> i32 {
+    let start = &raw mut __ramdisk_start;
+    let end = &raw const __ramdisk_used_end as usize;
+    let Some(length) = end.checked_sub(start as usize) else {
+        return -22;
+    };
+    unsafe {
+        lab_api::oslab_minifs_mount(start.cast(), length as u64)
+    }
+}
+
+// 在已挂载的镜像中查找 cat，打印长度和文件开头 4 个字节。
+fn show_cat() {
+    let mut pointer: *const u8 = core::ptr::null();
+    let mut length = 0u64;
+    let rc = unsafe {
+        lab_api::oslab_minifs_lookup(
+            b"cat".as_ptr(),
+            3,
+            &mut pointer,
+            &mut length,
+        )
+    };
+    let _ = console::oslab_println!(
+        "cat lookup={} bytes={}",
+        rc,
+        length
+    );
+    if rc == 0 && !pointer.is_null() && length >= 4 {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(pointer, 4)
+        };
+        let _ = console::oslab_println!(
+            "{:x} {:x} {:x} {:x}",
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3]
+        );
+    }
 }
 
 fn read_version() {
@@ -400,6 +445,24 @@ extern "C" fn dispatch(f: &mut Frame) {
                 (Some(_), crate::abi::SYS_READ) => {
                     crate::stdio::read_stdin(f.x[10], f.x[11], f.x[12])
                         .map(|n| n as i64)
+                }
+                (Some(_), crate::abi::SYS_FILE_CREATE)
+                | (Some(_), crate::abi::SYS_FILE_DELETE)
+                | (Some(_), crate::abi::SYS_FILE_READ)
+                | (Some(_), crate::abi::SYS_FILE_WRITE)
+                | (Some(_), crate::abi::SYS_FILE_NEXT)
+                | (Some(_), crate::abi::SYS_FILE_STAT)
+                | (Some(_), crate::abi::SYS_FILE_RENAME) => {
+                    crate::minifs_user::dispatch(
+                        f.x[17],
+                        [
+                            f.x[10],
+                            f.x[11],
+                            f.x[12],
+                            f.x[13],
+                        ],
+                    )
+                    .map(|n| n as i64)
                 }
                 (Some(id), crate::abi::SYS_BRK) => {
                     match crate::task::address_space(id) {
@@ -2540,23 +2603,110 @@ pub extern "C" fn oslab_main() -> ! {
         */
 
         // 完成实验七的调度与串口输入后重新判定实验四
-        /*crate::sleep::enable_preemption();
+        /*
+        crate::sleep::enable_preemption();
         unsafe {
             lab_api::oslab_judge_lab_4_testcase();
-        }*/
+        }
+        */
+
         // 实验八
-        /*if let Err(rc) = unsafe { teaching::run("mq-fifo") } {
+        /*
+        if let Err(rc) = unsafe { teaching::run("mq-fifo") } {
             let _ = console::oslab_println!("mq-fifo: {}", rc);
-        }*/
-        /*unsafe {
+        }
+        
+        unsafe {
             lab_api::oslab_judge_lab_8_case_mq_bad_pointer_testcase();
-        }*/
-        /*if let Err(rc) = unsafe { teaching::run("mq") } {
+        }
+        
+        if let Err(rc) = unsafe { teaching::run("mq") } {
             let _ = console::oslab_println!("mq: {}", rc);
-        }*/
+        }
+        
         unsafe {
             lab_api::oslab_judge_lab_8_testcase();
         }
+        */
+
+        // 实验九：挂载课程镜像，查找 cat，再卸载。
+        /*
+
+        let rc = mount_course();
+        let _ = console::oslab_println!("mount={}", rc);
+        /*
+        if rc == 0 {
+            show_cat();
+
+            // 试跑 files
+            if let Err(err) = unsafe {
+                teaching::run("files")
+            } {
+                let _ = console::oslab_println!("files: {}", err);
+            }
+
+            let rc = unsafe {
+                lab_api::oslab_minifs_unmount()
+            };
+            let _ = console::oslab_println!("unmount={}", rc);
+        }
+        */
+
+        /*
+        if rc == 0 {
+            // files-rw 写入并读回 notes 后退出，cat-notes 再按参数读取 notes。
+            // 两个任务共用同一次挂载，中间不能卸载或换镜像。
+            let result = unsafe {
+                teaching::run("files-rw")
+                    .and_then(|_| teaching::run("cat-notes"))
+            };
+            if let Err(err) = result {
+                let _ = console::oslab_println!("run: {}", err);
+            }
+
+            let rc = unsafe {
+                lab_api::oslab_minifs_unmount()
+            };
+            let _ = console::oslab_println!("unmount={}", rc);
+        }
+        */
+
+        if rc == 0 {
+            let result = unsafe {
+                teaching::run("files-rw")
+                    .and_then(|_| teaching::run("stat-notes"))
+                    .and_then(|_| teaching::run("ls"))
+                    .and_then(|_| teaching::run("rename-notes"))
+                    .and_then(|_| teaching::run("ls"))
+            };
+            if let Err(err) = result {
+                let _ = console::oslab_println!("run: {}", err);
+            }
+
+            let rc = unsafe {
+                lab_api::oslab_minifs_unmount()
+            };
+            let _ = console::oslab_println!("unmount={}", rc);
+        }
+
+        /*
+        unsafe {
+            lab_api::oslab_judge_lab_9_testcase();
+        }
+        */
+
+        */
+
+        // 实验九
+        unsafe {
+            lab_api::oslab_judge_lab_9_testcase();
+        }
+
+        // 实验九选做
+        unsafe {
+            lab_api::oslab_judge_lab_9_group_extensions_testcase();
+        }
+        
     }
     
     console::flush();
