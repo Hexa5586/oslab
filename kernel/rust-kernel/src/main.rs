@@ -26,6 +26,7 @@ mod teaching;
 mod mq;
 mod minifs;
 mod minifs_user;
+mod spawn;
 
 // 目前还没有串口驱动。实验一之后，可以在等待前打印 _info 帮助排错。
 #[panic_handler]
@@ -471,6 +472,15 @@ extern "C" fn dispatch(f: &mut Frame) {
                         ),
                         None => Err(crate::abi::EFAULT),
                     }
+                }
+                (Some(_), crate::abi::SYS_SPAWN) => {
+                    crate::spawn::sys_spawn([
+                        f.x[10],
+                        f.x[11],
+                        f.x[12],
+                        f.x[13],
+                        f.x[14],
+                    ])
                 }
                 (Some(id), crate::abi::SYS_MQ_CREATE) => {
                     crate::mq::result(crate::mq::sys_create(id))
@@ -2436,6 +2446,60 @@ fn try_pause() {
     );
 }
 
+/*fn run_shell() -> Result<(), i32> {
+    let name = b"shell";
+    let mut elf = core::ptr::null();
+    let (mut len, mut id) = (0, 0);
+    let arg = lab_api::OslabArgument {
+        bytes: name.as_ptr(),
+        length: 5,
+    };
+    let check = |rc: i32| if rc == 0 { Ok(()) } else { Err(rc) };
+    let (mut status, mut reason) = (-1, 0);
+    let owner = unsafe {
+        check(lab_api::oslab_minifs_lookup(
+            name.as_ptr(), 5, &mut elf, &mut len,
+        ))?;
+        check(lab_api::oslab_task_create_args(
+            elf, len, 1, &arg, &mut id,
+        ))?;
+        let rc = lab_api::oslab_task_set_stdin_owner(id);
+        check(lab_api::oslab_task_join(id, &mut status, &mut reason))?;
+        rc
+    };
+    let _ = console::oslab_println!(
+        "shell reason={} status={}", reason, status
+    );
+    check(owner)
+}*/
+
+fn run_shell() -> Result<(), i32> {
+    let name = b"shell";
+    let mut elf = core::ptr::null();
+    let (mut len, mut id) = (0, 0);
+    let arg = lab_api::OslabArgument {
+        bytes: name.as_ptr(),
+        length: 5,
+    };
+    let check = |rc: i32| if rc == 0 { Ok(()) } else { Err(rc) };
+    let (mut status, mut reason) = (-1, 0);
+    let owner = unsafe {
+        check(lab_api::oslab_minifs_lookup(
+            name.as_ptr(), 5, &mut elf, &mut len,
+        ))?;
+        check(lab_api::oslab_task_create_args(
+            elf, len, 1, &arg, &mut id,
+        ))?;
+        let rc = lab_api::oslab_task_set_stdin_owner(id);
+        check(lab_api::oslab_task_join(id, &mut status, &mut reason))?;
+        rc
+    };
+    let _ = console::oslab_println!(
+        "shell reason={} status={}", reason, status
+    );
+    check(owner)
+}
+
 /// 汇编启动时已启用 Sv39，准备好内核栈和内核堆。
 /// 函数签名中的 `!` 表示它不会返回给启动代码。
 #[unsafe(no_mangle)]
@@ -2697,16 +2761,37 @@ pub extern "C" fn oslab_main() -> ! {
 
         */
 
-        // 实验九
-        unsafe {
+         // 实验九
+        /*unsafe {
             lab_api::oslab_judge_lab_9_testcase();
         }
 
         // 实验九选做
         unsafe {
             lab_api::oslab_judge_lab_9_group_extensions_testcase();
+        }*/
+
+        // 实验十：打开时钟抢占，挂载镜像，运行 files 留下 notes，再启动 shell。
+        /*crate::sleep::enable_preemption();
+
+        let mut rc = mount_course();
+        if rc == 0 {
+            let session = unsafe { teaching::run("files") }
+                .and_then(|_| run_shell());
+            let end = unsafe { lab_api::oslab_minifs_unmount() };
+            rc = session.err().unwrap_or(end);
         }
-        
+        if rc != 0 {
+            let _ = console::oslab_println!("session error={}", rc);
+        }*/
+        /*crate::sleep::enable_preemption();
+        unsafe {
+            lab_api::oslab_judge_lab_10_group_completion_testcase();
+        }*/
+        crate::sleep::enable_preemption();
+        unsafe {
+            lab_api::oslab_judge_lab_10_testcase();
+        }
     }
     
     console::flush();
