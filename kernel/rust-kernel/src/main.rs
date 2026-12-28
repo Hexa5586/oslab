@@ -2478,6 +2478,7 @@ fn oslab_judge() {
         lab_api::oslab_judge_lab_8_testcase();
         lab_api::oslab_judge_lab_9_testcase();
         lab_api::oslab_judge_lab_10_testcase();
+        lab_api::oslab_judge_lab_11_testcase();
     }
 }
 
@@ -2539,8 +2540,7 @@ fn run_shell() -> Result<(), i32> {
 /// 函数签名中的 `!` 表示它不会返回给启动代码。
 #[unsafe(no_mangle)]
 pub extern "C" fn oslab_main() -> ! {
-    
-
+    // 这里保留各实验的调试和评测调用，当前均以注释形式保留，不参与启动流程。
 
     // 实验二 Testcase
 
@@ -2590,14 +2590,7 @@ pub extern "C" fn oslab_main() -> ! {
     
     // 实验三
     // run_s_timer_exercise();
-    // 安装正式陷阱入口，内核态运行时 sscratch 保持为 0。
-    unsafe {
-        core::arch::asm!(
-            "csrw stvec, {}",
-            in(reg) trap_entry as *const () as usize
-        );
-        core::arch::asm!("csrw sscratch, zero");
-    }
+    // 说明：陷阱入口安装已移到下方正常启动流程，在挂载镜像和进入 shell 前执行。
 
     // 实验四
     /*
@@ -2668,22 +2661,22 @@ pub extern "C" fn oslab_main() -> ! {
     */
 
     // 实验五：先试跑 hello，再运行不带文件名的 cat。
-    let rc = unsafe { pages::map_pool() };
-    if rc == 0 {
+    // 说明：物理页池初始化已移到下方正常启动流程，在安装陷阱入口之后执行。
+    /*
+    let result = unsafe {
+        teaching::run("hello")
+            .and_then(|_| teaching::run("cat"))
+    };
+    if let Err(err) = result {
+        let _ = console::oslab_println!("run: {}", err);
+    }
 
-        let result = unsafe {
-            teaching::run("hello")
-                .and_then(|_| teaching::run("cat"))
-        };
-        if let Err(err) = result {
-            let _ = console::oslab_println!("run: {}", err);
-        }
+    unsafe {
+        lab_api::oslab_judge_lab_5_testcase();
+    }
+    */
 
-        unsafe {
-            lab_api::oslab_judge_lab_5_testcase();
-        }
-
-        // 实验六
+    // 实验六
 
         /*
         let _ = lab6_brk_shrink_check();
@@ -2825,11 +2818,45 @@ pub extern "C" fn oslab_main() -> ! {
         /*crate::sleep::enable_preemption();
         unsafe {
             lab_api::oslab_judge_lab_10_group_completion_testcase();
-        }*/
+        }
         crate::sleep::enable_preemption();
         unsafe {
             lab_api::oslab_judge_lab_10_testcase();
+        }*/
+
+        // 实验十一
+        /*
+        crate::sleep::enable_preemption();
+        unsafe {
+            lab_api::oslab_judge_lab_11_testcase();
         }
+        */
+
+    // 正常启动：先安装陷阱入口，再初始化物理页池。
+    unsafe {
+        core::arch::asm!(
+            "csrw stvec, {}",
+            in(reg) trap_entry as *const () as usize
+        );
+        core::arch::asm!("csrw sscratch, zero");
+    }
+
+    let rc = unsafe { pages::map_pool() };
+    if rc == 0 {
+        // 进入交互 shell。
+        crate::sleep::enable_preemption();
+
+        let _ = crate::stdio::set_stdin_owner(0);
+        let mut session_rc = mount_course();
+        if session_rc == 0 {
+            let session = run_shell();
+            let end = unsafe { lab_api::oslab_minifs_unmount() };
+            session_rc = session.err().unwrap_or(end);
+        }
+        if session_rc != 0 {
+            let _ = console::oslab_println!("session error={}", session_rc);
+        }
+
     }
 
     

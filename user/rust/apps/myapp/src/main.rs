@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: MIT
 #![no_std]
 #![no_main]
-use oslab_app::{argv_bytes, write_all};
+use oslab_app::{abi, argv_bytes, file_create, file_write, write_all};
 
 fn app_main(argc: usize, argv: *const *const u8) -> i32 {
-    // 入口保证参数表在程序退出前有效。第 0 项是命令名，第 1 项才是名字。
-    let name = unsafe { argv_bytes(argc, argv, 1) }.unwrap_or(b"world");
-    if write_all(b"Hello, ") && write_all(name) && write_all(b"!\n") { 0 } else { 1 }
+    // 参数表在程序退出前保持可读，第 1 项是用户输入的正文。
+    let word = unsafe { argv_bytes(argc, argv, 1) };
+    let (2, Some(word)) = (argc, word) else {
+        write_all(b"usage: myapp WORD\n");
+        return 2;
+    };
+
+    // 文件已存在时停止，避免覆盖原来的 notes。
+    let rc = file_create(b"notes");
+    if rc != 0 {
+        if rc == -abi::EEXIST {
+            write_all(b"notes exists\n");
+        } else {
+            write_all(b"create failed\n");
+        }
+        return 1;
+    }
+
+    // 只把参数正文写入文件，不把提示消息里的换行写进去。
+    if file_write(b"notes", word) != 0 {
+        write_all(b"write failed\n");
+        return 1;
+    }
+    if write_all(b"saved notes\n") { 0 } else { 1 }
 }
 
 oslab_app::rust_app_entry!(app_main);
