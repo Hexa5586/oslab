@@ -16,6 +16,13 @@ const ZERO_RECORD: abi::oslab_mq_record = abi::oslab_mq_record {
 };
 
 #[derive(Clone, Copy)]
+struct Completion {
+    owner: u64,
+    child: u64,
+    queued: bool,
+}
+
+#[derive(Clone, Copy)]
 struct Queue {
     active: bool,
     generation: u32,
@@ -23,6 +30,8 @@ struct Queue {
     head: u32,
     count: u32,
     records: [abi::oslab_mq_record; RECORDS_PER_QUEUE],
+    /// 已预留给某个子任务的退出通知；None 表示普通队列。
+    completion: Option<Completion>,
 }
 
 const EMPTY_QUEUE: Queue = Queue {
@@ -32,6 +41,7 @@ const EMPTY_QUEUE: Queue = Queue {
     head: 0,
     count: 0,
     records: [ZERO_RECORD; RECORDS_PER_QUEUE],
+    completion: None,
 };
 
 static QUEUES: KernelCell<[Queue; QUEUE_SLOTS]> =
@@ -103,6 +113,9 @@ pub fn result(rc: i64) -> Result<i64, i64> {
 fn enqueue(slot: usize, source: u64, message: &abi::oslab_mq_message) -> i32 {
     QUEUES.with(|queues| {
         let queue = &mut queues[slot];
+        if queue.completion.is_some() {
+            return -16;
+        }
         if queue.count as usize >= RECORDS_PER_QUEUE {
             return -11;
         }
@@ -148,6 +161,7 @@ pub unsafe extern "C" fn oslab_mq_create(owner: u64, queue: *mut u64) -> i32 {
             slot.owner = owner;
             slot.head = 0;
             slot.count = 0;
+            slot.completion = None;
 
             let id = ((next as u64) << 32) | i as u64;
             unsafe {
@@ -170,23 +184,133 @@ pub extern "C" fn oslab_mq_destroy(owner: u64, queue: u64) -> i32 {
         Err(rc) => return rc,
     };
 
+    let mut cancelled = None;
     let rc = QUEUES.with(|queues| {
         let entry = &mut queues[slot];
         if entry.owner != owner {
             return -1;
         }
+        cancelled = entry.completion;
         entry.active = false;
         entry.head = 0;
         entry.count = 0;
+        entry.completion = None;
         0
     });
 
     if rc == 0 {
         crate::task::wake_all_queue_waiters(queue);
+        if let Some(completion) = cancelled {
+            crate::stdio::completion_cancelled(
+                completion.owner,
+                completion.child,
+            );
+        }
     }
 
     rc
 
+}
+
+fn available_completion(
+    queues: &[Queue; QUEUE_SLOTS],
+    owner: u64,
+    queue: u64,
+) -> Result<usize, i64> {
+    if owner == 0 || !crate::task::is_live(owner) {
+        return Err(abi::EINVAL);
+    }
+
+    if queue & (1u64 << 63) != 0 {
+        return Err(abi::EINVAL);
+    }
+    let generation = (queue >> 32) as u32;
+    let slot = (queue & 0xffff_ffff) as usize;
+    if generation == 0 || slot >= QUEUE_SLOTS {
+        return Err(abi::EINVAL);
+    }
+    let entry = &queues[slot];
+    if !entry.active || entry.generation != generation {
+        return Err(abi::EIDRM);
+    }
+    if entry.owner != owner {
+        return Err(abi::EPERM);
+    }
+    if entry.count != 0
+        || entry.completion.is_some()
+        || queues
+            .iter()
+            .any(|other| {
+                other
+                    .completion
+                    .is_some_and(|completion| completion.owner == owner)
+            })
+    {
+        return Err(abi::EBUSY);
+    }
+    Ok(slot)
+}
+
+/// 在装入程序前检查 owner 能否把 queue 留给一次子任务退出通知。
+pub fn validate_completion(owner: u64, queue: u64) -> Result<(), i64> {
+    QUEUES.with(|queues| available_completion(queues, owner, queue).map(|_| ()))
+}
+
+/// 为子任务 child 预约 owner 的队列 queue，成功后才允许 child 入队。
+pub fn reserve_completion(owner: u64, queue: u64, child: u64) -> Result<(), i64> {
+    QUEUES.with(|queues| {
+        let slot = available_completion(queues, owner, queue)?;
+        if queues
+            .iter()
+            .any(|entry| entry.completion.is_some_and(|c| c.child == child))
+        {
+            return Err(abi::EBUSY);
+        }
+        queues[slot].completion = Some(Completion {
+            owner,
+            child,
+            queued: false,
+        });
+        Ok(())
+    })
+}
+
+/// 查询 child 应当把标准输入交还给谁；没有预约时返回 None。
+pub fn foreground_parent(child: u64) -> Option<u64> {
+    QUEUES.with(|queues| {
+        queues
+            .iter()
+            .filter_map(|entry| entry.completion)
+            .find(|completion| completion.child == child)
+            .map(|completion| completion.owner)
+    })
+}
+
+/// 子任务退出时按预约把完成记录写入队列，并唤醒一个等待该队列的接收者。
+pub fn complete_task(child: u64, status: i32, reason: u32) {
+    let queue = QUEUES.with(|queues| -> Option<u64> {
+        let slot = queues.iter().position(|entry| {
+            entry
+                .completion
+                .is_some_and(|c| c.child == child && !c.queued)
+        })?;
+        let entry = &mut queues[slot];
+        assert!(entry.count == 0);
+        let mut record = ZERO_RECORD;
+        record.kind = abi::MQ_RECORD_KIND_TASK_COMPLETION;
+        record.source_task_id = child;
+        record.completion_status = status;
+        record.completion_reason = reason;
+        let index =
+            ((entry.head + entry.count) % RECORDS_PER_QUEUE as u32) as usize;
+        entry.records[index] = record;
+        entry.count += 1;
+        entry.completion.as_mut().unwrap().queued = true;
+        Some(((entry.generation as u64) << 32) | slot as u64)
+    });
+    if let Some(queue) = queue {
+        crate::task::wake_one_queue_waiter(queue);
+    }
 }
 
 pub fn on_task_exit(owner: u64) {
@@ -195,23 +319,32 @@ pub fn on_task_exit(owner: u64) {
     }
 
     let mut ids = [0u64; QUEUE_SLOTS];
+    let mut cancelled = [None; QUEUE_SLOTS];
     let mut count = 0usize;
 
     QUEUES.with(|queues| {
         for (slot, entry) in queues.iter_mut().enumerate() {
             if entry.active && entry.owner == owner {
                 ids[count] = ((entry.generation as u64) << 32) | slot as u64;
+                cancelled[count] = entry.completion;
                 count += 1;
 
                 entry.active = false;
                 entry.head = 0;
                 entry.count = 0;
+                entry.completion = None;
             }
         }
     });
 
     for i in 0..count {
         crate::task::wake_all_queue_waiters(ids[i]);
+        if let Some(completion) = cancelled[i] {
+            crate::stdio::completion_cancelled(
+                completion.owner,
+                completion.child,
+            );
+        }
     }
 }
 
@@ -225,6 +358,14 @@ pub unsafe extern "C" fn oslab_mq_send(
         return -22;
     }
 
+    let slot = match decode_queue(queue) {
+        Ok(slot) => slot,
+        Err(rc) => return rc,
+    };
+    if QUEUES.with(|queues| queues[slot].completion.is_some()) {
+        return -16;
+    }
+
     if message.is_null() || (message as usize) & 7 != 0 {
         return -22;
     }
@@ -233,11 +374,6 @@ pub unsafe extern "C" fn oslab_mq_send(
     if !valid_message(&message) {
         return -22;
     }
-
-    let slot = match decode_queue(queue) {
-        Ok(slot) => slot,
-        Err(rc) => return rc,
-    };
 
     let rc = enqueue(slot, source, &message);
     if rc == 0 {
@@ -266,6 +402,10 @@ pub fn sys_send(
         Ok(slot) => slot,
         Err(rc) => return rc as i64,
     };
+
+    if QUEUES.with(|queues| queues[slot].completion.is_some()) {
+        return -16;
+    }
 
     let pointer = user_pointer as usize;
     if let Err(errno) = crate::task::validate_user_read(
@@ -337,6 +477,9 @@ pub fn sys_recv(
 
                 QUEUES.with(|queues| {
                     let entry = &mut queues[slot];
+                    if record.kind == abi::MQ_RECORD_KIND_TASK_COMPLETION {
+                        entry.completion = None;
+                    }
                     entry.head = (entry.head + 1) % RECORDS_PER_QUEUE as u32;
                     entry.count -= 1;
                 });

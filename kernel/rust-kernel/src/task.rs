@@ -37,6 +37,8 @@ pub enum Error {
     NotJoinable,
     /// 当前没有可运行的任务。
     NoRunnable,
+    /// 装载后、入队前的回调拒绝创建，携带它报告的正错误号。
+    Commit(i64),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +66,8 @@ struct Task {
     context: TaskContext,
     trap_stack: TrapStack,
     started: bool,
+    /// 为真时退出后保留结果等待 join；spawn 创建的子任务默认退出后自动回收。
+    retain_until_join: bool,
 }
 
 struct Scheduler {
@@ -159,6 +163,7 @@ pub fn available_id() -> Result<u64, Error> {
     })
 }
 
+/*
 /// 接管已经装载好的程序，登记为就绪任务并排到队尾。
 pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
     let id = match available_id() {
@@ -195,6 +200,74 @@ pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
     });
 
     Ok(id)
+}
+*/
+
+fn enqueue_loaded(
+    program: LoadedProgram,
+    id: u64,
+    retain_until_join: bool,
+) -> u64 {
+    SCHEDULER.with(|state| {
+        let slot = state
+            .slots
+            .iter()
+            .position(|slot| slot.is_none())
+            .expect("创建前已确认有空任务槽");
+        state.slots[slot] = Some(Task {
+            id,
+            program,
+            state: TaskState::Runnable,
+            wait: Wait::None,
+            terminal: None,
+            context: TaskContext {
+                ra: 0,
+                sp: 0,
+                s: [0; 12],
+            },
+            trap_stack: TrapStack([0; 16384]),
+            started: false,
+            retain_until_join,
+        });
+        state.next_id += 1;
+        state.ready.push_back(slot);
+    });
+    id
+}
+
+/// 接管已经装载好的程序，登记为就绪任务并排到队尾。
+pub fn create_joinable(program: LoadedProgram) -> Result<u64, Error> {
+    let id = match available_id() {
+        Ok(id) => id,
+        Err(err) => {
+            // 任务尚未进入任务表，由创建者负责回收程序占用的页。
+            let _ = program.release();
+            return Err(err);
+        }
+    };
+    Ok(enqueue_loaded(program, id, true))
+}
+
+/// 装载完成后先执行 `commit(child)`，成功后才把任务放入就绪队列。
+/// `commit` 失败时释放程序资源，不推进任务号，也不留下半提交状态。
+pub fn create_transaction(
+    program: LoadedProgram,
+    commit: impl FnOnce(u64) -> Result<(), i64>,
+) -> Result<u64, Error> {
+    let id = match available_id() {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = program.release();
+            return Err(err);
+        }
+    };
+
+    if let Err(rc) = commit(id) {
+        let _ = program.release();
+        return Err(Error::Commit(rc));
+    }
+
+    Ok(enqueue_loaded(program, id, false))
 }
 
 /// 返回正在用户态执行或触发系统调用的任务号；内核未执行任务时返回 None。
@@ -324,9 +397,11 @@ pub fn run_once() -> Result<(), Error> {
     SCHEDULER.with(|state| {
         state.started = false;
     });
+    reap_exited();
 
     Ok(())
 }
+
 
 /// 当前任务主动让出：先把自己放回就绪队尾，再切换回调度器。
 pub fn yield_current() {
@@ -367,8 +442,16 @@ pub fn finish_current(status: i64, reason: u32) {
         )
     });
 
-    // 若退出任务正持有标准输入，撤销它的输入权。
+    let completion_status =
+        if reason == crate::abi::MQ_COMPLETION_REASON_NORMAL_EXIT {
+            status as i32
+        } else {
+            crate::abi::SPAWN_TASK_TRAP_COMPLETION_STATUS
+        };
+
+    // 先处理输入归属，再投递完成通知，最后清理退出者自己的队列。
     crate::stdio::on_task_exit(task_id);
+    crate::mq::complete_task(task_id, completion_status, reason);
     crate::mq::on_task_exit(task_id);
     crate::sleep::end_user_quantum();
 
@@ -534,6 +617,18 @@ pub fn is_live(id: u64) -> bool {
     })
 }
 
+/// 任务仍在就绪队列中等待首次调度时返回 true。
+pub fn is_ready(id: u64) -> bool {
+    SCHEDULER.with(|state| {
+        state
+            .slots
+            .iter()
+            .flatten()
+            .find(|task| task.id == id)
+            .is_some_and(|task| task.state == TaskState::Runnable)
+    })
+}
+
 /// 以本次中断读到的 now 为准，唤醒所有已经到期的睡眠任务并返回个数。
 /// 先唤醒等待最久的一个；期限相同时按任务号从小到大。
 pub fn wake_due(now: u64) -> usize {
@@ -627,32 +722,70 @@ pub fn run() -> Result<(), Error> {
     }
 }
 
+/// 在调度器栈上回收已退出且不需要等待 join 的任务。
+pub fn reap_exited() {
+    for slot in 0..CAPACITY {
+        let program = SCHEDULER.with(|state| {
+            if state.current == Some(slot) {
+                return None;
+            }
+            let task = state.slots[slot].as_ref()?;
+            if task.state != TaskState::Exited || task.retain_until_join {
+                return None;
+            }
+            Some(state.slots[slot].take().unwrap().program)
+        });
+        if let Some(program) = program {
+            assert_eq!(program.release(), 0, "回收退出任务地址空间失败");
+        }
+    }
+}
+
 /// 等待指定任务结束并回收其地址空间。
 pub fn join(id: u64) -> Result<(i32, u32), Error> {
-    loop {
-        let found = SCHEDULER.with(|state| {
-            let slot = state
-                .slots
-                .iter()
-                .position(|slot| {
-                    slot.as_ref().is_some_and(|task| task.id == id)
-                })
-                .ok_or(Error::NotJoinable)?;
-            Ok::<(usize, Option<(i32, u32)>), Error>((
-                slot,
-                state.slots[slot].as_ref().unwrap().terminal,
-            ))
-        })?;
+    let previous = SCHEDULER.with(|state| {
+        let task = state
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|task| task.id == id)
+            .ok_or(Error::NotJoinable)?;
+        Ok(core::mem::replace(&mut task.retain_until_join, true))
+    })?;
 
-        if let Some(result) = found.1 {
-            let task = SCHEDULER.with(|state| state.slots[found.0].take());
-            let task = task.expect("已结束任务仍在任务表中");
-            assert_eq!(task.program.release(), 0, "回收任务地址空间失败");
+    loop {
+        let result =
+            SCHEDULER.with(|state| -> Result<Option<(i32, u32)>, Error> {
+                let task = state
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|task| task.id == id)
+                    .ok_or(Error::NotJoinable)?;
+                if task.terminal.is_some() {
+                    task.retain_until_join = false;
+                }
+                Ok(task.terminal)
+            })?;
+
+        if let Some(result) = result {
+            reap_exited();
             return Ok(result);
         }
 
-        // 目标还没结束，先继续调度下一轮。
-        run_once()?;
+        if let Err(error) = run_once() {
+            SCHEDULER.with(|state| {
+                if let Some(task) = state
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|task| task.id == id)
+                {
+                    task.retain_until_join = previous;
+                }
+            });
+            return Err(error);
+        }
     }
 }
 

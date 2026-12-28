@@ -21,13 +21,13 @@ static INPUT: KernelCell<Input> = KernelCell::new(Input {
 });
 
 /// 判断 id 当前是否拥有标准输入。
-fn owns_stdin(id: u64) -> bool {
+pub(crate) fn owns_stdin(id: u64) -> bool {
     INPUT.with(|input| input.owner == id)
 }
 
 /// 改变标准输入归属。真正换人时增加代次，并叫醒原来的读者，
 /// 让旧的读取请求能够返回错误而不是一直等待。
-fn change_stdin_owner(id: u64) {
+pub(crate) fn change_stdin_owner(id: u64) {
     let previous = INPUT.with(|input| {
         let previous = input.owner;
 
@@ -132,9 +132,16 @@ pub fn read_stdin(
     }
 }
 
-/// 任务 id 退出时，如果它正持有标准输入，就撤销它的输入权。
+/// 任务 id 退出时，若仍持有标准输入，则交还给仍有预约的父任务。
 pub fn on_task_exit(id: u64) {
     if owns_stdin(id) {
-        change_stdin_owner(0);
+        change_stdin_owner(crate::mq::foreground_parent(id).unwrap_or(0));
+    }
+}
+
+/// 撤销 owner 为 child 预约的完成通知后，若父任务仍存活则收回输入。
+pub fn completion_cancelled(owner: u64, child: u64) {
+    if owns_stdin(child) && task::is_live(owner) {
+        change_stdin_owner(owner);
     }
 }

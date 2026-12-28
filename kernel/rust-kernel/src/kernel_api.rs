@@ -15,6 +15,7 @@ fn task_error(error: task::Error) -> i32 {
         task::Error::AlreadyRunning | task::Error::NoRunnable => {
             -abi::EBUSY as i32
         }
+        task::Error::Commit(errno) => -(errno as i32),
     }
 }
 
@@ -202,5 +203,18 @@ pub unsafe extern "C" fn oslab_task_join(
 #[unsafe(no_mangle)]
 pub extern "C" fn oslab_task_set_stdin_owner(task_id: u64) -> i32 {
     crate::stdio::set_stdin_owner(task_id)
+        .map_or_else(|error| -(error as i32), |_| 0)
+}
+/// 在 owner 拥有的空队列 queue 上预约就绪任务 child 的退出通知。
+#[unsafe(no_mangle)]
+pub extern "C" fn oslab_task_bind_completion(
+    owner: u64,
+    queue: u64,
+    child: u64,
+) -> i32 {
+    if !task::is_live(owner) || !task::is_ready(child) {
+        return -abi::EINVAL as i32;
+    }
+    crate::mq::reserve_completion(owner, queue, child)
         .map_or_else(|error| -(error as i32), |_| 0)
 }
