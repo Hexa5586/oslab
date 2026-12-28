@@ -2436,10 +2436,48 @@ fn try_pause() {
     );
 }
 
+#[allow(dead_code)]
+fn oslab_judge() {
+    unsafe {
+        core::arch::asm!(
+            "csrw stvec, {}",
+            in(reg) trap_entry as *const () as usize
+        );
+        core::arch::asm!("csrw sscratch, zero");
+    }
+
+    let rc = unsafe { pages::map_pool() };
+    if rc != 0 {
+        let _ = console::oslab_println!("map_pool failed={}", rc);
+        return;
+    }
+
+    unsafe {
+        lab_api::oslab_judge_lab_1_testcase();
+        lab_api::oslab_judge_lab_2_testcase();
+        lab_api::oslab_judge_lab_3_testcase();
+        lab_api::oslab_judge_lab_4_testcase();
+        lab_api::oslab_judge_lab_5_testcase();
+        lab_api::oslab_judge_lab_6_testcase();
+    }
+
+    crate::sleep::enable_preemption();
+
+    unsafe {
+        lab_api::oslab_judge_lab_7_testcase();
+        lab_api::oslab_judge_lab_8_testcase();
+        lab_api::oslab_judge_lab_9_testcase();
+        lab_api::oslab_judge_lab_10_testcase();
+    }
+}
+
 /// 汇编启动时已启用 Sv39，准备好内核栈和内核堆。
 /// 函数签名中的 `!` 表示它不会返回给启动代码。
 #[unsafe(no_mangle)]
 pub extern "C" fn oslab_main() -> ! {
+    
+
+
     // 实验二 Testcase
 
     // try_input(7);
@@ -2569,7 +2607,7 @@ pub extern "C" fn oslab_main() -> ! {
     let rc = unsafe { pages::map_pool() };
     if rc == 0 {
 
-        /*let result = unsafe {
+        let result = unsafe {
             teaching::run("hello")
                 .and_then(|_| teaching::run("cat"))
         };
@@ -2579,7 +2617,7 @@ pub extern "C" fn oslab_main() -> ! {
 
         unsafe {
             lab_api::oslab_judge_lab_5_testcase();
-        }*/
+        }
 
         // 实验六
 
@@ -2697,6 +2735,7 @@ pub extern "C" fn oslab_main() -> ! {
 
         */
 
+        /*
         // 实验九
         unsafe {
             lab_api::oslab_judge_lab_9_testcase();
@@ -2706,8 +2745,13 @@ pub extern "C" fn oslab_main() -> ! {
         unsafe {
             lab_api::oslab_judge_lab_9_group_extensions_testcase();
         }
+        */
         
     }
+
+    
+
+    // oslab_judge();
     
     console::flush();
     let stop = sbi::oslab_sbi_system_reset(0, 0);
